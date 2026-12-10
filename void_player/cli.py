@@ -90,8 +90,8 @@ def _run_doctor() -> int:
     return 0 if ok else 1
 
 
-def main():
-    argv = list(sys.argv[1:])
+def main(argv_override: list[str] | None = None):
+    argv = list(sys.argv[1:] if argv_override is None else argv_override)
     start_live = None
     if argv and argv[0] == "live":
         start_live = True
@@ -104,7 +104,7 @@ def main():
         description="Minimalist TUI lossless audio player & live ASCII visualizer",
     )
     parser.add_argument("music_dir", nargs="?", default=None, help="Folder to scan for audio files")
-    parser.add_argument("--live", action="store_true", help="Start in Spotify / OS Live Sync mode")
+    parser.add_argument("--live", action="store_true", help="Start in Spotify / Feishin / OS Live Sync mode")
     parser.add_argument("--doctor", action="store_true", help="Verify audio backend, DACs, and dependencies")
     parser.add_argument("--setup-wsl", action="store_true", help="Install Windows bridge packages from WSL2")
     parser.add_argument("-V", "--version", action="version", version=f"void-player {__version__}")
@@ -121,6 +121,10 @@ def main():
     from void_player.app import VoidPlayerApp
     target = Path(args.music_dir).expanduser() if args.music_dir else None
     VoidPlayerApp(target, start_live=start_live).run()
+
+
+def main_live():
+    main(["--live", *sys.argv[1:]])
 
 
 if __name__ == "__main__":

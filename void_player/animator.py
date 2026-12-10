@@ -2,7 +2,7 @@ import io
 import math
 import time
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance
 from rich.color import Color
 from rich.segment import Segment
 from rich.style import Style
@@ -19,6 +19,19 @@ BAYER_4X2 = np.array(
     [[0.08, 0.44], [0.62, 0.26], [0.17, 0.53], [0.70, 0.35]],
     dtype=np.float32,
 )[None, :, None, :]
+BAYER_4X4 = (
+    np.array(
+        [
+            [0, 8, 2, 10],
+            [12, 4, 14, 6],
+            [3, 11, 1, 9],
+            [15, 7, 13, 5],
+        ],
+        dtype=np.float32,
+    )
+    / 16.0
+    - 0.5
+)
 BLACK_COLOR = Color.from_rgb(0, 0, 0)
 BLACK_STYLE = Style(color=BLACK_COLOR, bgcolor=BLACK_COLOR)
 
@@ -29,7 +42,7 @@ class AsciiAnimator:
         self._cover_id: int = 0
         self.modes = ["cover", "prism", "void"]
         self.mode_idx = 0
-        self.render_modes = ["ascii", "halfblock", "braille"]
+        self.render_modes = ["halfblock", "ascii", "braille"]
         self.render_idx = 0
         self.eco_mode: bool = False
         self.smooth_bass = 0.0
@@ -46,6 +59,7 @@ class AsciiAnimator:
         self._roi_X: np.ndarray | None = None
         self._roi_Y: np.ndarray | None = None
         self._roi_grain: np.ndarray | None = None
+        self._dither_cache: dict[tuple[int, int], np.ndarray] = {}
         self._frame_half: float = 0.94
         self._aspect: float = 1.0
         self._fg_cache: dict[int, Style] = {}
@@ -101,14 +115,16 @@ class AsciiAnimator:
             return
         try:
             img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            img = img.resize((360, 360), Image.Resampling.LANCZOS)
+            img = img.resize((400, 400), Image.Resampling.LANCZOS)
+            img = ImageEnhance.Sharpness(img).enhance(1.35)
+            img = ImageEnhance.Contrast(img).enhance(1.08)
             arr = np.asarray(img, dtype=np.float32) / 255.0
             lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
             p96 = float(np.percentile(lum, 96))
             if p96 > 0.04:
-                gain = min(1.85, 0.90 / max(p96, 0.22))
+                gain = min(1.85, 0.92 / max(p96, 0.22))
                 arr = np.clip(arr * gain, 0.0, 1.0)
-            arr = np.power(arr, 0.80)
+            arr = np.power(arr, 0.82)
             self.cover_arr = arr
             self.mode_idx = 0
         except Exception:
@@ -117,7 +133,7 @@ class AsciiAnimator:
     def _get_grid(self, cols: int, rows: int, rmode: str):
         key = (cols, rows, rmode)
         if self._grid_key != key:
-            aspect = cols / max(rows * 2.08, 1.0)
+            aspect = cols / max(rows * 2.04, 1.0)
             if rmode == "halfblock":
                 sx, sy = 1, 2
             elif rmode == "braille":
@@ -129,7 +145,7 @@ class AsciiAnimator:
             ys = np.linspace(-1.0, 1.0, gh, dtype=np.float32)
             self._X, self._Y = np.meshgrid(xs, ys)
             self._aspect = aspect
-            frame = min(1.0, aspect) * 0.94
+            frame = min(1.0, aspect) * 0.95
             self._frame_half = frame
 
             x_idx = np.flatnonzero(np.abs(xs) <= frame)
@@ -153,6 +169,16 @@ class AsciiAnimator:
             self._static_key = None
         return self._X, self._Y, self._aspect
 
+    def _get_dither(self, h: int, w: int) -> np.ndarray:
+        k = (h, w)
+        d = self._dither_cache.get(k)
+        if d is None:
+            if len(self._dither_cache) > 8:
+                self._dither_cache.clear()
+            d = np.tile(BAYER_4X4, ((h + 3) // 4, (w + 3) // 4))[:h, :w, None]
+            self._dither_cache[k] = d
+        return d
+
     def _get_fg_style(self, k: int) -> Style:
         style = self._fg_cache.get(k)
         if style is None:
@@ -168,7 +194,7 @@ class AsciiAnimator:
     def _get_hb_style(self, k: int) -> Style:
         style = self._hb_cache.get(k)
         if style is None:
-            if len(self._hb_cache) > 8000:
+            if len(self._hb_cache) > 10000:
                 self._hb_cache.clear()
             fg = (k >> 24) & 0xFFFFFF
             bg = k & 0xFFFFFF
@@ -203,19 +229,20 @@ class AsciiAnimator:
             iy = np.clip(((Y * inv + 0.5) * (h - 1)).astype(np.int32), 0, h - 1)
             return self.cover_arr[iy, ix].copy()
 
-        zoom = 1.022 + 0.014 * math.sin(t * 1.8) + 0.026 * bass + 0.050 * punch
+        zoom = 1.018 + 0.012 * math.sin(t * 1.8) + 0.024 * bass + 0.044 * punch
         inv = 0.5 / (frame * zoom)
         ix = np.clip(((X * inv + 0.5) * (w - 1)).astype(np.int32), 0, w - 1)
         iy = np.clip(((Y * inv + 0.5) * (h - 1)).astype(np.int32), 0, h - 1)
 
         sampled = self.cover_arr[iy, ix]
-        boost = 1.0 + 0.16 * bass + 0.14 * mid + 0.32 * punch
+        boost = 1.0 + 0.14 * bass + 0.12 * mid + 0.28 * punch
         out = sampled * boost
 
-        grain_amp = 0.026 + 0.034 * treble + 0.024 * punch
-        grain = self._roi_grain[int(t * 10.0) % 12] * grain_amp
-        lit = np.max(sampled, axis=-1) > 0.032
-        out[lit] += grain[lit, None]
+        if self.active_render_mode != "halfblock":
+            grain_amp = 0.026 + 0.034 * treble + 0.024 * punch
+            grain = self._roi_grain[int(t * 10.0) % 12] * grain_amp
+            lit = np.max(sampled, axis=-1) > 0.032
+            out[lit] += grain[lit, None]
         np.clip(out, 0.0, 1.0, out=out)
         return out
 
@@ -323,11 +350,11 @@ class AsciiAnimator:
         return np.clip(np.stack([red, green, blue], axis=-1), 0.0, 1.0)
 
     def _quant_step(self, area: int, heavy: bool = False) -> int:
-        if area > 26000:
-            return 64 if heavy else 48
-        if area > 12000:
-            return 48 if heavy else 32
-        return 32 if heavy else 24
+        if area > 22000:
+            return 48 if heavy else 40
+        if area > 10000:
+            return 24 if heavy else 24
+        return 12 if heavy else 16
 
     def _encode_ascii(self, rgb: np.ndarray, cols: int, rows: int, row0: int, col0: int) -> list[Strip]:
         sub_rows, sub_cols = rgb.shape[0], rgb.shape[1]
@@ -377,8 +404,10 @@ class AsciiAnimator:
         sub_cols = rgb.shape[1]
         lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
         step = self._quant_step(cols * rows, heavy=True)
-        q = ((rgb * 255.0).astype(np.int32) // step) * step
-        q[lum < 0.03] = 0
+        dith = self._get_dither(rgb.shape[0], rgb.shape[1]) * (step * 0.65)
+        q = np.clip((rgb * 255.0) + dith, 0.0, 255.0).astype(np.int32)
+        q = (q // step) * step
+        q[lum < 0.025] = 0
 
         top = q[0::2]
         bot = q[1::2]

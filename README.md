@@ -55,7 +55,7 @@ void-player --doctor
 ## Usage
 
 ```bash
-void live                # Start directly in Live Sync (Spotify / Feishin / Browser)
+void-live                # Start directly in Live Sync (also works: void live)
 void-player              # Open local library (press g to pick any folder)
 void-player ~/Music      # Open a specific folder directly
 ```
@@ -74,6 +74,7 @@ Press `?` inside the app anytime, or click the `|<  >/||  >|  -  +  Dir` bar in 
 | `z` / `o` | Toggle Shuffle / Cycle Repeat (`off`, `all`, `one`) |
 | `g` | Open interactive Folder Picker |
 | `l` / `Tab` | Toggle Live Sync / Switch active media app |
+| `y` | Toggle OLED-style synced lyrics (local `.lrc` + LRCLIB) |
 | `m` | Cycle render mode (`ascii`, `halfblock`, `braille`) |
 | `e` | Toggle Eco static cover mode (ultra-low CPU for laptops) |
 | `v` | Cycle shader (`cover`, `prism`, `void`) |

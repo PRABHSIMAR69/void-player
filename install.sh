@@ -15,6 +15,7 @@ else
     "$VENV_DIR/bin/pip" install --upgrade --quiet "$ZIP_URL"
     ln -sf "$VENV_DIR/bin/void-player" "$BIN_DIR/void-player"
     ln -sf "$VENV_DIR/bin/void" "$BIN_DIR/void"
+    ln -sf "$VENV_DIR/bin/void-live" "$BIN_DIR/void-live"
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;
         *) echo "Note: add $BIN_DIR to your PATH (export PATH=$BIN_DIR:\$PATH)" ;;

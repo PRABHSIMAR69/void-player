@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "void-player"
-version = "0.1.1"
+version = "0.1.2"
 description = "Minimalist TUI lossless audio player and live audio-reactive ASCII visualizer"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-keywords = ["tui", "music", "flac", "ascii", "visualizer", "wasapi", "spotify", "textual"]
+keywords = ["tui", "music", "flac", "ascii", "visualizer", "wasapi", "spotify", "lyrics", "textual"]
 dependencies = [
     "textual>=0.80.0",
     "mutagen>=1.47.0",
@@ -26,6 +26,7 @@ dependencies = [
 [project.scripts]
 void-player = "void_player.cli:main"
 void = "void_player.cli:main"
+void-live = "void_player.cli:main_live"
 
 [tool.setuptools.packages.find]
 include = ["void_player*"]
