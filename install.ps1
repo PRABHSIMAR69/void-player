@@ -42,6 +42,7 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
     Write-Host "Python 3.11+ not found. Installing uv runtime..." -ForegroundColor Yellow
     Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
     Add-ToUserPath (Join-Path $env:USERPROFILE ".local\bin")
+    Add-ToUserPath (Join-Path $env:USERPROFILE ".cargo\bin")
     & uv tool install --force --python 3.12 "void-player @ $ZipUrl"
     & uv tool update-shell 2>$null
 }
@@ -50,9 +51,9 @@ Write-Host ""
 if (Get-Command void-player -ErrorAction SilentlyContinue) {
     $ver = & void-player --version
     Write-Host "$ver is ready!" -ForegroundColor Green
-    Write-Host "Run:  void-widget     (Floating 60 FPS Desktop Widget + Synced Lyrics)" -ForegroundColor Cyan
-    Write-Host "Run:  void-live       (TUI Live Sync for Spotify / Feishin / Browser)" -ForegroundColor Cyan
-    Write-Host "Run:  void-player     (Local FLAC / MP3 / WAV player)" -ForegroundColor Cyan
+    Write-Host "  void-widget   -> 60 FPS floating desktop widget + synced lyrics" -ForegroundColor Cyan
+    Write-Host "  void-live     -> Terminal Live Sync (Spotify / Feishin / browser)" -ForegroundColor Cyan
+    Write-Host "  void-player   -> Local lossless FLAC / MP3 / WAV player" -ForegroundColor Cyan
 } else {
-    Write-Host "Installed! Restart your terminal, or run:  python -m void_player --live" -ForegroundColor Yellow
+    Write-Host "Installed! Reopen your terminal, or run:  python -m void_player --live" -ForegroundColor Yellow
 }

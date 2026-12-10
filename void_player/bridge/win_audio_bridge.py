@@ -330,11 +330,10 @@ class AudioEngine:
         except Exception:
             pass
         meter = None
-        ticks = 0
         prev_val = 0.0
         while not self.shutdown_flag:
-            time.sleep(0.033)
             if self.stream is not None and not self.paused:
+                time.sleep(0.033)
                 bass, mid, treble = self._compute_bands()
                 sr = max(self.samplerate, 1)
                 self._emit({
@@ -347,8 +346,8 @@ class AudioEngine:
                     "dur": round(self.total_frames / sr, 2),
                 })
             elif self.live_mode and self.live_playing:
-                ticks += 1
-                if meter is None or self._meter_reset or ticks % 180 == 0:
+                time.sleep(0.033)
+                if meter is None or self._meter_reset:
                     self._meter_reset = False
                     meter = _create_peak_meter()
                 val = 0.0
@@ -369,6 +368,8 @@ class AudioEngine:
                     "pos": round(self._current_live_pos(), 3),
                     "dur": round(self.live_dur, 2),
                 })
+            else:
+                time.sleep(0.15)
 
     def _pick_session(self, manager):
         sessions = []
@@ -445,7 +446,7 @@ class AudioEngine:
         while not self.shutdown_flag:
             if not self.live_mode:
                 self.live_playing = False
-                await asyncio.sleep(0.30)
+                await asyncio.sleep(0.35)
                 continue
 
             if self.reset_smtc:
@@ -486,12 +487,15 @@ class AudioEngine:
                 title = (info.title or "").strip() if info else ""
                 artist = (info.artist or "").strip() if info else ""
                 album = (info.album_title or "").strip() if info else ""
-                key = (app_id, title, artist, album)
 
+                if not title and not artist:
+                    await asyncio.sleep(0.25)
+                    continue
+
+                key = (app_id, title, artist, album)
                 if key != last_key:
                     last_tl_sig = None
 
-                # Only resync timeline when SMTC actually publishes a new snapshot
                 try:
                     tl = session.get_timeline_properties()
                     if tl is not None:

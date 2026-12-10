@@ -1,8 +1,8 @@
 import base64
 import random
 import shutil
-import subprocess
 import string
+import subprocess
 import sys
 import threading
 import time
@@ -163,7 +163,7 @@ class FolderModal(ModalScreen):
                 yield MiniBtn("Select This Folder", id="btn-folder-select")
                 yield MiniBtn("Cancel", id="btn-folder-cancel")
             yield Static(
-                f"[bold {ab}]enter[/] open  [bold {ab}]s[/] select current  [bold {ab}]backspace[/] up  [bold {ab}]esc[/] cancel",
+                f"[bold {ab}]enter[/] open   [bold {ab}]s[/] select current   [bold {ab}]backspace[/] up   [bold {ab}]esc[/] cancel",
                 id="folder-hint",
             )
 
@@ -287,7 +287,7 @@ class HelpModal(ModalScreen):
         background: rgba(0, 0, 0, 0.82);
     }
     #help-box {
-        width: 74;
+        width: 76;
         max-width: 94%;
         height: auto;
         max-height: 92%;
@@ -317,34 +317,46 @@ class HelpModal(ModalScreen):
         super().__init__()
         self.theme_c = theme
 
+    def _row(self, lk: str, ld: str, rk: str, rd: str) -> str:
+        ab = self.theme_c["accent_bright"]
+        tx = self.theme_c["text"]
+        mu = self.theme_c["muted"]
+        return (
+            f"  [bold {ab}]{lk:<12}[/] [{tx}]{ld:<18}[/]"
+            f"[{mu}]|[/]  "
+            f"[bold {ab}]{rk:<12}[/] [{tx}]{rd:<18}[/]"
+        )
+
     def compose(self) -> ComposeResult:
         ac = self.theme_c["accent"]
         ab = self.theme_c["accent_bright"]
         mu = self.theme_c["muted"]
-        body = "\n".join([
+        lines = [
             f"[bold {ac}]PLAYBACK[/]",
-            f"  [bold {ab}]up/down[/]     browse tracks     [bold {ab}]enter/space[/]  play / pause",
-            f"  [bold {ab}]n / p[/]       next / prev       [bold {ab}]s[/]            stop",
-            f"  [bold {ab}]left/right[/]  seek -/+ 5s       [bold {ab}]+ / -[/]        volume (100% pure)",
-            f"  [bold {ab}]z / o[/]       shuffle / repeat  [{mu}]or click sidebar controls[/]",
+            self._row("enter", "play selected", "space", "pause / resume"),
+            self._row("up / down", "browse tracks", "pgup / pgdn", "scroll list"),
+            self._row("n / p", "next / prev track", "s", "stop playback"),
+            self._row("left / right", "seek -/+ 5s", "+ / -", "volume (100% pure)"),
+            self._row("z / o", "shuffle / repeat", "g", "pick music folder"),
             "",
             f"[bold {ac}]VISUALS & LYRICS[/]",
-            f"  [bold {ab}]y[/]           synced lyrics     [{mu}]local .lrc + LRCLIB (,/. sync)[/]",
-            f"  [bold {ab}]m[/]           render mode       [{mu}]halfblock / ascii / braille[/]",
-            f"  [bold {ab}]v[/]           shader            [{mu}]cover / prism / void[/]",
-            f"  [bold {ab}]e[/]           eco static mode   [{mu}]0% CPU static cover[/]",
-            f"  [bold {ab}]t[/]           color theme       [{mu}]void/adaptive/mono/cat/gruv[/]",
-            f"  [bold {ab}][ / ][/]       speed             [bold {ab}]f / b[/]        expand / sidebar",
+            self._row("m", "render mode", "v", "shader mode"),
+            self._row("t", "color theme", "e", "eco static (0% CPU)"),
+            self._row("[ / ]", "animation speed", "f / b", "expand / sidebar"),
+            self._row("y", "toggle lyrics", ", / .", "sync -/+ 0.25s"),
+            self._row("u", "retry lyrics", "w", "floating widget"),
             "",
-            f"[bold {ac}]LIVE SYNC, FOLDERS & DAC[/]",
-            f"  [bold {ab}]l / tab[/]     live sync / app   [{mu}]Spotify, Feishin, browser[/]",
-            f"  [bold {ab}]g[/]           pick folder       [bold {ab}]/ / r[/]        search / rescan",
-            f"  [bold {ab}]w[/]           desktop widget    [bold {ab}]d[/]            output DAC",
-            f"  [bold {ab}]u[/]           retry lyrics      [bold {ab}]q[/]            quit",
-        ])
+            f"[bold {ac}]LIVE SYNC & SYSTEM[/]",
+            self._row("l", "toggle live sync", "tab", "switch media app"),
+            self._row("d", "output DAC picker", "/", "fuzzy search"),
+            self._row("r", "rescan folder", "q", "quit void-player"),
+        ]
         with Vertical(id="help-box"):
-            yield Static(body, id="help-body")
-            yield Static(f"[bold {ab}]esc / ? / q[/] close", id="help-hint")
+            yield Static("\n".join(lines), id="help-body")
+            yield Static(
+                f"[bold {ab}]esc / ? / q[/] close   [{mu}]tip: press w for the 60fps desktop widget[/]",
+                id="help-hint",
+            )
 
     def on_mount(self):
         box = self.query_one("#help-box", Vertical)
@@ -406,7 +418,7 @@ class DeviceModal(ModalScreen):
             yield ListView(id="device-list")
             ab = self.theme_c["accent_bright"]
             yield Static(
-                f"[bold {ab}]enter[/] select & save  [bold {ab}]r[/] rescan USB  [bold {ab}]esc[/] cancel",
+                f"[bold {ab}]enter[/] select & save   [bold {ab}]r[/] rescan USB   [bold {ab}]esc[/] cancel",
                 id="modal-hint",
             )
 
@@ -474,6 +486,7 @@ class DeviceModal(ModalScreen):
 
 class VoidPlayerApp(App):
     AUTO_FOCUS = "#track-list"
+    TITLE = "void-player"
 
     CSS = """
     Screen {
@@ -595,6 +608,7 @@ class VoidPlayerApp(App):
         Binding("tab", "cycle_live_source", "Source", priority=True),
         ("w", "open_widget", "Widget"),
         ("y", "toggle_lyrics", "Lyrics"),
+        ("u", "retry_lyrics", "Retry"),
         ("comma", "lyric_earlier", "Sync-"),
         ("full_stop", "lyric_later", "Sync+"),
         ("g", "open_folder", "Folder"),
@@ -657,6 +671,7 @@ class VoidPlayerApp(App):
         self.current_idx: int = -1
         self.current_track: Track | None = None
         self.playback_state: str = "idle"
+        self.playback_error: str = ""
         self.output_mode: str = "WASAPI"
         self.audio_devices: list[dict] = []
         self.selected_device_id: int | None = None
@@ -674,6 +689,8 @@ class VoidPlayerApp(App):
         self.live_sessions: int = 0
         self.live_state: str = "idle"
         self.live_error: str = ""
+        self.notice_text: str = ""
+        self._notice_until: float = 0.0
         self.is_fullscreen: bool = False
         self.sidebar_visible: bool = True
         self._deck_dirty: bool = True
@@ -686,6 +703,8 @@ class VoidPlayerApp(App):
         self._lyrics_req_id: int = 0
         self._last_lyric_sig: tuple = ()
         self._last_lyric_key: tuple = ()
+        self._last_lyric_args: tuple = ("", "", "", 0.0, None)
+        self._lyric_auto_retried: bool = False
         self.lyric_offset: float = 0.0
         self._fps: float = 0.0
         self._fps_frames: int = 0
@@ -706,12 +725,12 @@ class VoidPlayerApp(App):
                 yield Input(placeholder="/ filter tracks...", id="search-box", disabled=True)
                 yield ListView(id="track-list")
                 with Horizontal(id="controls"):
-                    yield MiniBtn("|<", id="btn-prev")
-                    yield MiniBtn(">||", id="btn-play")
-                    yield MiniBtn(">|", id="btn-next")
-                    yield MiniBtn("-", id="btn-vdown")
+                    yield MiniBtn("«", id="btn-prev")
+                    yield MiniBtn("▸", id="btn-play")
+                    yield MiniBtn("»", id="btn-next")
+                    yield MiniBtn("−", id="btn-vdown")
                     yield MiniBtn("+", id="btn-vup")
-                    yield MiniBtn("Dir", id="btn-dir")
+                    yield MiniBtn("dir", id="btn-dir")
                 yield Static("", id="deck")
             with Vertical(id="stage"):
                 yield AsciiCanvas(self.visualizer, id="art-pane")
@@ -735,6 +754,11 @@ class VoidPlayerApp(App):
             self._set_live_mode(True)
         self.set_interval(0.05, self._tick_lyrics)
         self.set_timer(0.02, self._tick_animation)
+
+    def _set_notice(self, msg: str, duration: float = 3.5):
+        self.notice_text = msg
+        self._notice_until = time.monotonic() + duration
+        self._render_status_bar()
 
     def _update_track_border(self):
         tl = self.query_one("#track-list", ListView)
@@ -794,10 +818,15 @@ class VoidPlayerApp(App):
     def _update_canvas_title(self):
         pane = self.query_one("#art-pane", AsciiCanvas)
         prefix = f"live:{self.live_source.lower()}" if self.live_mode else "canvas"
-        eco_tag = " | eco" if self.visualizer.eco_mode else ""
+        if self.visualizer.eco_mode and self.visualizer.active_mode == "cover":
+            rate_str = "eco"
+        elif self._is_paused():
+            rate_str = "idle"
+        else:
+            rate_str = f"{self._fps:.0f}fps"
         pane.border_title = (
             f" {prefix} // {self.visualizer.active_mode} "
-            f"| {self.visualizer.active_render_mode} | {self.theme_name}{eco_tag} ({self._fps:.0f}fps) "
+            f"| {self.visualizer.active_render_mode} | {self.theme_name} ({rate_str}) "
         )
 
     def _render_status_bar(self):
@@ -805,6 +834,10 @@ class VoidPlayerApp(App):
         ac = self.theme_c["accent"]
         ab = self.theme_c["accent_bright"]
         badge = f"[bold #000000 on {ab}] LIVE [/]" if self.live_mode else f"[bold #000000 on {ac}] VOID [/]"
+        if self.notice_text and time.monotonic() < self._notice_until:
+            bar.update(f"{badge}  [{ab}]{self.notice_text}[/{ab}]")
+            return
+        self.notice_text = ""
         live_hint = f"[bold {ab}]tab[/] app  " if self.live_mode else f"[bold {ab}]g[/] dir  "
         bar.update(
             f"{badge}  "
@@ -852,7 +885,7 @@ class VoidPlayerApp(App):
             pos += max(0.0, time.monotonic() - self._pos_sync_ts)
             if self.track_dur > 0.0:
                 pos = min(self.track_dur, pos)
-        return pos
+        return max(0.0, pos)
 
     def _progress_str(self, width: int = 10) -> str:
         ac = self.theme_c["accent"]
@@ -862,11 +895,22 @@ class VoidPlayerApp(App):
         bar = f"[{ac}]" + ("=" * filled) + f"[/{ac}][#27272a]" + ("-" * (width - filled)) + "[/#27272a]"
         return f"[#a1a1aa]{_fmt_time(pos)}[/] {bar} [#71717a]{_fmt_time(self.track_dur)}[/]"
 
-    def _trigger_lyrics_fetch(self, title: str, artist: str, album: str = "", dur: float = 0.0, track_path: Path | None = None):
+    def _trigger_lyrics_fetch(
+        self,
+        title: str,
+        artist: str,
+        album: str = "",
+        dur: float = 0.0,
+        track_path: Path | None = None,
+        force: bool = False,
+    ):
         key = (title.strip(), artist.strip(), str(track_path or ""))
-        if key == self._last_lyric_key:
+        if not force and key == self._last_lyric_key and self.lyrics_status != "none":
             return
         self._last_lyric_key = key
+        self._last_lyric_args = (title, artist, album, dur, track_path)
+        if not force:
+            self._lyric_auto_retried = False
         if not title.strip():
             self.lyrics_data = None
             self.lyrics_status = "idle"
@@ -874,7 +918,7 @@ class VoidPlayerApp(App):
             return
         self.lyrics_data = None
         self.lyrics_status = "loading"
-        self._lyrics_req_id = self.lyrics_mgr.fetch(title, artist, album, dur, track_path)
+        self._lyrics_req_id = self.lyrics_mgr.fetch(title, artist, album, dur, track_path, force=force)
         self._render_lyrics(force=True)
 
     def _on_lyrics_ready_bg(self, req_id: int, data: LyricsData | None):
@@ -892,8 +936,23 @@ class VoidPlayerApp(App):
         if req_id != self._lyrics_req_id:
             return
         self.lyrics_data = data
-        self.lyrics_status = "ready" if (data and data.has_any) else "none"
+        if data and data.has_any:
+            self.lyrics_status = "ready"
+            self._lyric_auto_retried = True
+        else:
+            self.lyrics_status = "none"
+            if not self._lyric_auto_retried and self._last_lyric_args[0].strip():
+                self._lyric_auto_retried = True
+                snap_key = self._last_lyric_key
+                self.set_timer(2.5, lambda: self._auto_retry_lyrics(snap_key))
         self._render_lyrics(force=True)
+
+    def _auto_retry_lyrics(self, snap_key: tuple):
+        if snap_key != self._last_lyric_key or self.lyrics_status == "ready":
+            return
+        title, artist, album, dur, tpath = self._last_lyric_args
+        if title.strip():
+            self._trigger_lyrics_fetch(title, artist, album, dur or self.track_dur, tpath, force=True)
 
     def _render_lyrics(self, force: bool = False):
         if not self.show_lyrics:
@@ -926,8 +985,8 @@ class VoidPlayerApp(App):
             if not force and sig == self._last_lyric_sig:
                 return
             self._last_lyric_sig = sig
-            lbar.border_title = " lyrics "
-            lbar.update(f"[#52525b]no synced lyrics found for this track[/]")
+            lbar.border_title = " lyrics // u to retry "
+            lbar.update("[#52525b]no synced lyrics found (press u to retry)[/]")
             return
 
         pos = self._current_pos()
@@ -973,7 +1032,7 @@ class VoidPlayerApp(App):
                 )
                 hud.update(f"[bold {ab}]LIVE[/]  [#71717a]waiting for media (tab: switch app)[/]  {eq}")
                 return
-            state_icon = ">" if self.live_state == "playing" else "||" if self.live_state == "paused" else "[]"
+            state_icon = "▸" if self.live_state == "playing" else "||" if self.live_state == "paused" else "▪"
             src_extra = f" [tab:{self.live_sessions}]" if self.live_sessions > 1 else ""
             prog_line = self._progress_str(9) if self.track_dur > 0 else "[#52525b]tab: switch media app[/]"
             deck.update(
@@ -992,8 +1051,19 @@ class VoidPlayerApp(App):
             )
             return
 
+        if self.playback_error:
+            deck.update(
+                f"[#f87171]audio error:[/]\n"
+                f"[#fca5a5]{self.playback_error[:28]}[/]\n"
+                "[#52525b]d: pick DAC | ?: help[/]\n"
+                f"{flags}\n"
+                f"{eq}"
+            )
+            hud.update(f"[#f87171]{self.playback_error}[/]  {flags}")
+            return
+
         if not self.current_track:
-            dac_hint = f"dac: {self.preferred_dac[:20]}" if self.preferred_dac else "d: pick DAC | y: lyrics"
+            dac_hint = f"dac: {self.preferred_dac[:20]}" if self.preferred_dac else "d: pick DAC | w: widget"
             deck.update(
                 "[#71717a]no track loaded[/]\n"
                 "[#52525b]g: folder | l: live sync[/]\n"
@@ -1006,7 +1076,7 @@ class VoidPlayerApp(App):
 
         title = self.current_track.title[:28]
         artist = self.current_track.artist[:28]
-        state_icon = ">" if self.playback_state == "playing" else "||" if self.playback_state == "paused" else "[]"
+        state_icon = "▸" if self.playback_state == "playing" else "||" if self.playback_state == "paused" else "▪"
         prog = self._progress_str(9)
         deck.update(
             f"[bold {tx}]{state_icon} {title}[/]\n"
@@ -1028,6 +1098,19 @@ class VoidPlayerApp(App):
             return self.live_state != "playing"
         return self.playback_state != "playing"
 
+    def _tick_lyrics(self):
+        if self.notice_text and time.monotonic() >= self._notice_until:
+            self._render_status_bar()
+        if isinstance(self.screen, (DeviceModal, HelpModal, FolderModal)):
+            return
+        if self._is_paused():
+            return
+        if self.show_lyrics and self.lyrics_data and self.lyrics_data.has_synced:
+            self._render_lyrics(force=False)
+        cur_sec = int(self._current_pos())
+        if self._last_sig and cur_sec != self._last_sig[3]:
+            self._deck_dirty = True
+
     def _tick_animation(self):
         self._frame_scheduled = False
         if isinstance(self.screen, (DeviceModal, HelpModal, FolderModal)):
@@ -1039,15 +1122,14 @@ class VoidPlayerApp(App):
         pane = self.query_one("#art-pane", AsciiCanvas)
         did_refresh = pane.render_frame(self.audio_bass, self.audio_mid, self.audio_treble, paused=paused)
 
-        if self.show_lyrics and self.lyrics_data and self.lyrics_data.has_synced:
-            self._render_lyrics(force=False)
-
         cur_sec = int(self._current_pos())
         sig = (
             int(self.audio_bass * 8),
             int(self.audio_mid * 8),
             int(self.audio_treble * 8),
             cur_sec,
+            self.playback_state,
+            self.live_state,
         )
         if self._deck_dirty or sig != self._last_sig:
             self._deck_dirty = False
@@ -1058,16 +1140,7 @@ class VoidPlayerApp(App):
             self._frame_scheduled = True
             self.call_after_refresh(self._schedule_next_frame)
         else:
-            self.set_timer(0.18, self._tick_animation)
-
-    def _tick_lyrics(self):
-        if isinstance(self.screen, (DeviceModal, HelpModal, FolderModal)):
-            return
-        if self.show_lyrics and self.lyrics_data and self.lyrics_data.has_synced:
-            self._render_lyrics(force=False)
-        cur_sec = int(self._current_pos())
-        if self._last_sig and cur_sec != self._last_sig[3]:
-            self._deck_dirty = True
+            self.set_timer(0.25 if paused else 0.12, self._tick_animation)
 
     def _schedule_next_frame(self):
         if not self._frame_scheduled:
@@ -1082,9 +1155,8 @@ class VoidPlayerApp(App):
             self._fps_ts = now
             self._update_canvas_title()
         if self._is_paused() or (self.visualizer.eco_mode and self.visualizer.active_mode == "cover"):
-            self.set_timer(0.15, self._tick_animation)
+            self.set_timer(0.25, self._tick_animation)
             return
-        # Target 60 FPS with natural compositor VSync backpressure
         delay = max(0.002, (1.0 / 60.0) - elapsed)
         self.set_timer(delay, self._tick_animation)
 
@@ -1151,6 +1223,7 @@ class VoidPlayerApp(App):
             self._play_history.append(self.current_idx)
             if len(self._play_history) > 64:
                 self._play_history.pop(0)
+        self.playback_error = ""
         self.current_idx = idx
         self.current_track = self.tracks[idx]
         self.track_pos = 0.0
@@ -1287,27 +1360,39 @@ class VoidPlayerApp(App):
             self.track_dur = 0.0
             self.audio_bass = self.audio_mid = self.audio_treble = 0.0
             self._trigger_lyrics_fetch("", "")
+            self._update_canvas_title()
             self._deck_dirty = True
             return
         if kind == "live_error":
             self.live_error = event.get("message", "Live sync error")
             self._deck_dirty = True
             return
+        if kind == "error":
+            self.playback_error = event.get("message", "Audio playback error")
+            self.playback_state = "stopped"
+            self.audio_bass = self.audio_mid = self.audio_treble = 0.0
+            self._deck_dirty = True
+            return
         if kind == "playing":
+            self.playback_error = ""
             self.playback_state = "playing"
             self.output_mode = event.get("mode", self.backend.platform_label)
             self._pos_sync_ts = time.monotonic()
+            self._update_canvas_title()
         elif kind == "paused":
             self.track_pos = self._current_pos()
             self.playback_state = "paused"
             self.audio_bass = self.audio_mid = self.audio_treble = 0.0
+            self._update_canvas_title()
         elif kind == "resumed":
             self.playback_state = "playing"
             self._pos_sync_ts = time.monotonic()
+            self._update_canvas_title()
         elif kind == "stopped":
             self.playback_state = "stopped"
             self.audio_bass = self.audio_mid = self.audio_treble = 0.0
             self.track_pos = 0.0
+            self._update_canvas_title()
         elif kind == "finished":
             self.audio_bass = self.audio_mid = self.audio_treble = 0.0
             nxt = self._pick_next_index(auto=True)
@@ -1315,6 +1400,7 @@ class VoidPlayerApp(App):
                 self._play_index(nxt, push_history=(nxt != self.current_idx))
                 return
             self.playback_state = "stopped"
+            self._update_canvas_title()
         self._deck_dirty = True
 
     def _set_live_mode(self, enabled: bool):
@@ -1324,6 +1410,7 @@ class VoidPlayerApp(App):
         self.track_dur = 0.0
         self._pos_sync_ts = 0.0
         self.live_error = ""
+        self.playback_error = ""
         if self.live_mode:
             self.live_title = ""
             self.live_artist = ""
@@ -1348,6 +1435,23 @@ class VoidPlayerApp(App):
         self._render_status_bar()
         self._update_canvas_title()
         self._deck_dirty = True
+
+    def action_retry_lyrics(self):
+        if self._in_search():
+            return
+        if self.live_mode and self.live_title:
+            self._set_notice("retrying lyrics...")
+            self._trigger_lyrics_fetch(self.live_title, self.live_artist, self.live_album, self.track_dur, None, force=True)
+        elif not self.live_mode and self.current_track:
+            self._set_notice("retrying lyrics...")
+            self._trigger_lyrics_fetch(
+                self.current_track.title,
+                self.current_track.artist,
+                self.current_track.album,
+                self.current_track.duration,
+                self.current_track.path,
+                force=True,
+            )
 
     def action_lyric_earlier(self):
         if self._in_search():
@@ -1379,15 +1483,33 @@ class VoidPlayerApp(App):
         try:
             if plat == "wsl":
                 py_exe = shutil.which("pythonw.exe") or shutil.which("python.exe")
-                if py_exe:
-                    subprocess.Popen([py_exe, to_windows_path(widget_py)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                if not py_exe:
+                    self._set_notice("python.exe missing - run void-player --setup-wsl")
+                    return
+                subprocess.Popen(
+                    [py_exe, to_windows_path(widget_py)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
             elif plat == "windows":
                 pyw = shutil.which("pythonw") or sys.executable
                 subprocess.Popen([pyw, str(widget_py)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
-                subprocess.Popen([sys.executable, str(widget_py)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        except Exception:
-            pass
+                try:
+                    import tkinter  # noqa: F401
+                except Exception:
+                    self._set_notice("widget needs python3-tk (sudo apt install python3-tk)")
+                    return
+                subprocess.Popen(
+                    [sys.executable, str(widget_py)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            self._set_notice("launched void-widget")
+        except Exception as exc:
+            self._set_notice(f"widget failed: {str(exc)[:36]}")
 
     def action_open_folder(self):
         if self._in_search():

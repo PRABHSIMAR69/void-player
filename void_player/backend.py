@@ -1,5 +1,6 @@
 import base64
 import json
+import queue
 import re
 import shutil
 import subprocess
@@ -38,23 +39,32 @@ class WSLBridgeBackend:
 
     def __init__(self, on_event: Callable[[dict], None], preferred_dac: str = ""):
         self.on_event = on_event
+        self.proc = None
+        if shutil.which("python.exe") is None:
+            threading.Timer(0.2, lambda: self.on_event({"event": "error", "message": "python.exe missing (run --setup-wsl)"})).start()
+            return
         bridge_script = Path(__file__).resolve().parent / "bridge" / "win_audio_bridge.py"
         win_bridge_path = to_windows_path(bridge_script)
 
-        self.proc = subprocess.Popen(
-            ["python.exe", "-u", win_bridge_path],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-        )
-        threading.Thread(target=self._read_loop, daemon=True).start()
-        if preferred_dac:
-            self.set_preferred(preferred_dac)
+        try:
+            self.proc = subprocess.Popen(
+                ["python.exe", "-u", win_bridge_path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            threading.Thread(target=self._read_loop, daemon=True).start()
+            if preferred_dac:
+                self.set_preferred(preferred_dac)
+        except Exception as exc:
+            msg = str(exc)
+            threading.Timer(0.2, lambda: self.on_event({"event": "error", "message": msg})).start()
 
     def _read_loop(self):
-        assert self.proc.stdout is not None
+        if self.proc is None or self.proc.stdout is None:
+            return
         for line in self.proc.stdout:
             line = line.strip()
             if not line:
@@ -65,8 +75,11 @@ class WSLBridgeBackend:
                 continue
 
     def _send(self, payload: dict):
-        if self.proc.stdin and self.proc.poll() is None:
-            print(json.dumps(payload), file=self.proc.stdin, flush=True)
+        if self.proc and self.proc.stdin and self.proc.poll() is None:
+            try:
+                print(json.dumps(payload), file=self.proc.stdin, flush=True)
+            except Exception:
+                pass
 
     def play(self, track_path: Path):
         self._send({"cmd": "play", "path": to_windows_path(track_path)})
@@ -111,11 +124,16 @@ class WSLBridgeBackend:
         self._send({"cmd": "media_cycle_session"})
 
     def shutdown(self):
+        if self.proc is None:
+            return
         self._send({"cmd": "quit"})
         try:
             self.proc.wait(timeout=2)
         except Exception:
-            self.proc.kill()
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
 
 
 class NativeWindowsBackend:
@@ -180,7 +198,9 @@ class NativeUnixBackend:
         self.is_macos = is_macos
         self.platform_label = "CoreAudio" if is_macos else "PipeWire/ALSA"
         self.stream = None
-        self.file = None
+        self.stop_evt: threading.Event | None = None
+        self.decoder_thread: threading.Thread | None = None
+        self.pcm_queue: queue.Queue | None = None
         self.current_path: Path | None = None
         self.device_id: int | None = None
         self.device_name: str | None = preferred_dac.strip() or None
@@ -190,7 +210,9 @@ class NativeUnixBackend:
         self.cur_frame = 0
         self.total_frames = 0
         self.samplerate = 44100
+        self.seek_gen = 0
         self.pending_seek_sec = 0.0
+        self.seek_evt = threading.Event()
         self.fft_n = 1024
         self.hann = np.hanning(self.fft_n).astype(np.float32)
         self.fft_buf = np.zeros(self.fft_n, dtype=np.float32)
@@ -199,6 +221,10 @@ class NativeUnixBackend:
         self._m_mask = None
         self._t_mask = None
         self.live_mode = False
+        self.live_playing = False
+        self.live_pos = 0.0
+        self.live_dur = 0.0
+        self.live_pos_ts = 0.0
         self.pinned_player: str | None = None
         self.shutdown_flag = False
         self.lock = threading.Lock()
@@ -213,7 +239,6 @@ class NativeUnixBackend:
             self.sf = None
         threading.Thread(target=self._level_loop, daemon=True).start()
         threading.Thread(target=self._mpris_loop, daemon=True).start()
-        self._emit_devices()
 
     def _norm(self, name: str) -> str:
         return " ".join(re.sub(r"[(]\s*\d+\s*-\s*", "(", name or "").lower().split())
@@ -261,8 +286,8 @@ class NativeUnixBackend:
 
     def _level_loop(self):
         while not self.shutdown_flag:
-            time.sleep(0.06)
             if self.stream is not None and not self.paused:
+                time.sleep(0.033)
                 self._ensure_fft_masks(self.samplerate)
                 mag = np.abs(np.fft.rfft(self.fft_buf.copy() * self.hann)) / (self.fft_n * 0.5)
                 bass = float(np.sqrt(np.mean(mag[self._b_mask] ** 2))) if np.any(self._b_mask) else 0.0
@@ -275,9 +300,24 @@ class NativeUnixBackend:
                     "bass": round(min(1.0, bass * 5.2), 4),
                     "mid": round(min(1.0, mid * 8.5), 4),
                     "treble": round(min(1.0, treble * 15.0), 4),
-                    "pos": round(self.cur_frame / sr, 2),
+                    "pos": round(self.cur_frame / sr, 3),
                     "dur": round(self.total_frames / sr, 2),
                 })
+            elif self.live_mode and self.live_playing and self.live_dur > 0.0:
+                time.sleep(0.12)
+                est = self.live_pos + max(0.0, time.monotonic() - self.live_pos_ts)
+                est = min(self.live_dur, est)
+                self.on_event({
+                    "event": "level",
+                    "rms": 0.25,
+                    "bass": 0.30,
+                    "mid": 0.25,
+                    "treble": 0.20,
+                    "pos": round(est, 3),
+                    "dur": round(self.live_dur, 2),
+                })
+            else:
+                time.sleep(0.15)
 
     def _fetch_art_b64(self, url: str) -> str | None:
         if not url:
@@ -314,6 +354,7 @@ class NativeUnixBackend:
         last_state = None
         while not self.shutdown_flag:
             if not self.live_mode:
+                self.live_playing = False
                 time.sleep(0.35)
                 continue
             if not self.is_macos and not has_pctl:
@@ -324,19 +365,32 @@ class NativeUnixBackend:
                 continue
             try:
                 if has_pctl:
-                    fmt = "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}"
+                    plist = subprocess.run(["playerctl", "-l"], capture_output=True, text=True, timeout=1.0)
+                    scount = len([x for x in plist.stdout.splitlines() if x.strip()]) if plist.returncode == 0 else 1
+                    fmt = "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}\t{{mpris:length}}\t{{position}}"
                     res = subprocess.run([*self._pctl_prefix(), "metadata", "--format", fmt], capture_output=True, text=True, timeout=1.5)
                     if res.returncode != 0 or not res.stdout.strip():
                         self.pinned_player = None
+                        self.live_playing = False
                         if last_key is not None or last_state != "empty":
                             last_key = None
                             last_state = "empty"
                             self.on_event({"event": "live_empty"})
-                        time.sleep(0.6)
+                        time.sleep(0.55)
                         continue
-                    parts = (res.stdout.strip().split("\t") + ["", "", "", "", "", ""])[:6]
-                    st_raw, src, title, artist, album, art_url = parts
+                    parts = (res.stdout.strip().split("\t") + [""] * 8)[:8]
+                    st_raw, src, title, artist, album, art_url, len_us, pos_us = parts
                     state = "playing" if st_raw.lower() == "playing" else ("paused" if st_raw.lower() == "paused" else "stopped")
+                    self.live_playing = state == "playing"
+                    try:
+                        self.live_dur = float(len_us) / 1_000_000.0 if len_us else 0.0
+                    except Exception:
+                        self.live_dur = 0.0
+                    try:
+                        self.live_pos = float(pos_us) / 1_000_000.0 if pos_us else 0.0
+                        self.live_pos_ts = time.monotonic()
+                    except Exception:
+                        pass
                     key = (src, title, artist, album)
                     if key != last_key or state != last_state:
                         payload = {
@@ -345,7 +399,10 @@ class NativeUnixBackend:
                             "artist": artist or src,
                             "album": album,
                             "source": (src or "MPRIS").capitalize(),
+                            "sessions": max(1, scount),
                             "state": state,
+                            "pos": round(self.live_pos, 3),
+                            "dur": round(self.live_dur, 2),
                         }
                         if key != last_key:
                             b64 = self._fetch_art_b64(art_url)
@@ -355,12 +412,19 @@ class NativeUnixBackend:
                         last_key = key
                         last_state = state
                 elif self.is_macos:
-                    script = "tell application \"Spotify\" to if it is running then return (player state as string) & tab & name of current track & tab & artist of current track & tab & artwork url of current track"
+                    script = "tell application \"Spotify\" to if it is running then return (player state as string) & tab & name of current track & tab & artist of current track & tab & artwork url of current track & tab & (duration of current track as string) & tab & (player position as string)"
                     res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=1.5)
                     if res.returncode == 0 and res.stdout.strip():
-                        parts = (res.stdout.strip().split("\t") + ["", "", "", ""])[:4]
-                        st_raw, title, artist, art_url = parts
+                        parts = (res.stdout.strip().split("\t") + [""] * 6)[:6]
+                        st_raw, title, artist, art_url, dur_ms, pos_s = parts
                         state = "playing" if st_raw.lower() == "playing" else "paused"
+                        self.live_playing = state == "playing"
+                        try:
+                            self.live_dur = float(dur_ms) / 1000.0 if dur_ms else 0.0
+                            self.live_pos = float(pos_s) if pos_s else 0.0
+                            self.live_pos_ts = time.monotonic()
+                        except Exception:
+                            pass
                         key = ("spotify", title, artist)
                         if key != last_key or state != last_state:
                             payload = {
@@ -369,7 +433,10 @@ class NativeUnixBackend:
                                 "artist": artist or "Spotify",
                                 "album": "",
                                 "source": "Spotify",
+                                "sessions": 1,
                                 "state": state,
+                                "pos": round(self.live_pos, 3),
+                                "dur": round(self.live_dur, 2),
                             }
                             if key != last_key:
                                 b64 = self._fetch_art_b64(art_url)
@@ -380,7 +447,7 @@ class NativeUnixBackend:
                             last_state = state
             except Exception:
                 pass
-            time.sleep(0.55)
+            time.sleep(0.45)
 
     def set_volume(self, volume: float):
         self.volume = float(max(0.0, min(1.0, volume)))
@@ -424,88 +491,183 @@ class NativeUnixBackend:
 
     def play(self, track_path: Path, start_frame: int = 0, start_paused: bool = False):
         if self.sd is None or self.sf is None:
-            self.on_event({"event": "error", "message": "install sounddevice & soundfile"})
+            self.on_event({"event": "error", "message": "install libportaudio2, sounddevice, soundfile"})
             return
         self.live_mode = False
+        self.live_playing = False
         self.stop()
         try:
             audio_file = self.sf.SoundFile(str(track_path), "r")
-            if start_frame > 0:
-                audio_file.seek(min(start_frame, max(0, len(audio_file) - 1)))
+            total_frames = int(len(audio_file))
+            if start_frame > 0 and total_frames > 0:
+                audio_file.seek(min(start_frame, max(0, total_frames - 1)))
         except Exception as exc:
             self.on_event({"event": "error", "message": str(exc)})
             return
 
+        sr = int(audio_file.samplerate)
+        channels = int(audio_file.channels)
         self.current_path = track_path
-        self.samplerate = int(audio_file.samplerate)
-        self.total_frames = int(len(audio_file))
-        self.cur_frame = int(audio_file.tell())
+        self.samplerate = sr
+        self.total_frames = total_frames
+        self.cur_frame = start_frame
+        self.seek_gen += 1
+        base_gen = self.seek_gen
         self.pending_seek_sec = 0.0
+        self.seek_evt.clear()
+
+        stop_evt = threading.Event()
+        decode_done = threading.Event()
+        pcm_queue: queue.Queue = queue.Queue(maxsize=12)
+        state = {"carry": None, "carry_gen": base_gen, "eof": False}
+        decode_err = {"msg": ""}
+
+        def decoder_loop():
+            cur_gen = base_gen
+            try:
+                while not stop_evt.is_set():
+                    if self.seek_evt.is_set():
+                        self.seek_evt.clear()
+                        delta = self.pending_seek_sec
+                        self.pending_seek_sec = 0.0
+                        target = int(self.cur_frame + delta * sr)
+                        if total_frames > 0:
+                            target = max(0, min(max(0, total_frames - 1), target))
+                        else:
+                            target = max(0, target)
+                        try:
+                            audio_file.seek(target)
+                            self.cur_frame = target
+                        except Exception:
+                            pass
+                        cur_gen += 1
+                        self.seek_gen = cur_gen
+                        while True:
+                            try:
+                                pcm_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                    data = audio_file.read(16384, dtype="float32", always_2d=True)
+                    if len(data) == 0:
+                        while not stop_evt.is_set():
+                            try:
+                                pcm_queue.put((cur_gen, None), timeout=0.1)
+                                break
+                            except queue.Full:
+                                continue
+                        break
+                    while not stop_evt.is_set():
+                        if self.seek_evt.is_set():
+                            break
+                        try:
+                            pcm_queue.put((cur_gen, data), timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+            except Exception as exc:
+                decode_err["msg"] = str(exc)
+            finally:
+                decode_done.set()
+                try:
+                    audio_file.close()
+                except Exception:
+                    pass
+
+        dec_thread = threading.Thread(target=decoder_loop, daemon=True)
+        dec_thread.start()
+
+        wait_until = time.monotonic() + 0.4
+        while pcm_queue.qsize() < 2 and not decode_done.is_set() and time.monotonic() < wait_until:
+            time.sleep(0.01)
+
+        if decode_err["msg"]:
+            stop_evt.set()
+            self.on_event({"event": "error", "message": decode_err["msg"]})
+            return
 
         def callback(outdata, frames, time_info, status):
-            if self.pending_seek_sec != 0.0:
-                delta = self.pending_seek_sec
-                self.pending_seek_sec = 0.0
-                target = max(0, min(max(0, len(audio_file) - 1), int(audio_file.tell() + delta * audio_file.samplerate)))
-                audio_file.seek(target)
-                self.cur_frame = int(audio_file.tell())
-            if self.paused:
+            if self.paused or stop_evt.is_set():
                 outdata.fill(0)
                 self.rms = 0.0
                 return
-            data = audio_file.read(frames, dtype="float32", always_2d=True)
-            if len(data) == 0:
-                outdata.fill(0)
-                raise self.sd.CallbackStop()
-            mono = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
-            self.rms = float(np.sqrt(np.mean(mono * mono)))
-            n = len(mono)
-            if n >= self.fft_n:
-                self.fft_buf[:] = mono[-self.fft_n:]
-            else:
-                self.fft_buf[:-n] = self.fft_buf[n:]
-                self.fft_buf[-n:] = mono
-            self.cur_frame = int(audio_file.tell())
-            vol = self.volume
-            if len(data) < frames:
-                if vol < 0.999:
-                    outdata[: len(data)] = data * vol
+            block = np.zeros((frames, channels), dtype=np.float32)
+            filled = 0
+            cur_sgen = self.seek_gen
+            if state["carry_gen"] != cur_sgen:
+                state["carry"] = None
+                state["carry_gen"] = cur_sgen
+                state["eof"] = False
+            while filled < frames:
+                if state["carry"] is None:
+                    try:
+                        g, chunk = pcm_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if g != self.seek_gen:
+                        continue
+                    if chunk is None:
+                        state["eof"] = True
+                        break
+                    state["carry"] = chunk
+                    state["carry_gen"] = g
+                c = state["carry"]
+                take = min(frames - filled, len(c))
+                block[filled : filled + take] = c[:take]
+                filled += take
+                if take < len(c):
+                    state["carry"] = c[take:]
                 else:
-                    outdata[: len(data)] = data
-                outdata[len(data) :].fill(0)
-                raise self.sd.CallbackStop()
-            if vol < 0.999:
-                outdata[:] = data * vol
+                    state["carry"] = None
+            if filled > 0:
+                mono = block[:filled].mean(axis=1) if channels > 1 else block[:filled, 0]
+                self.rms = float(np.sqrt(np.mean(mono * mono)))
+                n = len(mono)
+                if n >= self.fft_n:
+                    self.fft_buf[:] = mono[-self.fft_n:]
+                else:
+                    self.fft_buf[:-n] = self.fft_buf[n:]
+                    self.fft_buf[-n:] = mono
+                self.cur_frame += filled
             else:
-                outdata[:] = data
+                self.rms = 0.0
+            vol = self.volume
+            if vol < 0.999 and filled > 0:
+                block[:filled] *= vol
+            outdata[:] = block
+            if state["eof"] and filled < frames:
+                raise self.sd.CallbackStop()
 
         def on_finished():
-            if self.file is audio_file:
+            if not stop_evt.is_set() and state["eof"]:
                 self.rms = 0.0
                 self.on_event({"event": "finished"})
 
         try:
             stream = self.sd.OutputStream(
                 device=self.device_id,
-                samplerate=audio_file.samplerate,
-                channels=audio_file.channels,
+                samplerate=sr,
+                channels=channels,
                 dtype="float32",
+                latency="high",
+                blocksize=2048,
                 callback=callback,
                 finished_callback=on_finished,
             )
             with self.lock:
-                self.file = audio_file
+                self.stop_evt = stop_evt
+                self.pcm_queue = pcm_queue
+                self.decoder_thread = dec_thread
                 self.stream = stream
                 self.paused = start_paused
                 self.stream.start()
             self.on_event({
                 "event": "paused" if start_paused else "playing",
                 "mode": self.platform_label,
-                "samplerate": audio_file.samplerate,
-                "dur": round(self.total_frames / max(self.samplerate, 1), 2),
+                "samplerate": sr,
+                "dur": round(total_frames / max(sr, 1), 2),
             })
         except Exception as exc:
-            audio_file.close()
+            stop_evt.set()
             self.on_event({"event": "error", "message": str(exc)})
 
     def toggle_pause(self):
@@ -518,25 +680,42 @@ class NativeUnixBackend:
 
     def stop(self):
         with self.lock:
-            if self.stream is not None:
-                try:
-                    self.stream.stop()
-                    self.stream.close()
-                except Exception:
-                    pass
-                self.stream = None
-            if self.file is not None:
-                self.file.close()
-                self.file = None
+            old_stream = self.stream
+            self.stream = None
+            old_evt = self.stop_evt
+            self.stop_evt = None
+            old_q = self.pcm_queue
+            self.pcm_queue = None
+            old_thread = self.decoder_thread
+            self.decoder_thread = None
             self.paused = False
             self.rms = 0.0
             self.cur_frame = 0
             self.total_frames = 0
+            self.pending_seek_sec = 0.0
+            self.seek_evt.clear()
             self.fft_buf.fill(0.0)
+        if old_evt is not None:
+            old_evt.set()
+        if old_stream is not None:
+            try:
+                old_stream.stop()
+                old_stream.close()
+            except Exception:
+                pass
+        if old_q is not None:
+            while True:
+                try:
+                    old_q.get_nowait()
+                except queue.Empty:
+                    break
+        if old_thread is not None and old_thread.is_alive():
+            old_thread.join(timeout=0.5)
 
     def seek(self, delta_sec: float):
         if self.stream is not None:
             self.pending_seek_sec += float(delta_sec)
+            self.seek_evt.set()
 
     def set_live(self, enabled: bool):
         if enabled:

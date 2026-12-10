@@ -17,6 +17,8 @@ DEFAULTS = {
     "repeat": "all",
     "eco_mode": False,
     "show_lyrics": True,
+    "widget_style": "hd",
+    "widget_quality": "high",
     "start_live": False,
 }
 
@@ -78,6 +80,8 @@ def save_config(cfg: dict) -> None:
             "repeat = " + json.dumps(str(cfg.get("repeat", "all"))),
             f"eco_mode = {eco}",
             f"show_lyrics = {lyr}",
+            "widget_style = " + json.dumps(str(cfg.get("widget_style", "hd"))),
+            "widget_quality = " + json.dumps(str(cfg.get("widget_quality", "high"))),
             f"start_live = {start_live}",
         ]
         CONFIG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")

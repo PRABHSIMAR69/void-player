@@ -1,10 +1,17 @@
 import base64
+import os
 from dataclasses import dataclass
 from pathlib import Path
 import mutagen
 from mutagen.flac import Picture
 
 SUPPORTED_EXTS = {".flac", ".wav", ".mp3", ".ogg", ".opus", ".aiff", ".aif"}
+SKIP_DIRS = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__",
+    "appdata", "windows", "program files", "program files (x86)",
+    "programdata", "$recycle.bin", "system volume information",
+    "proc", "sys", "dev", "run",
+}
 
 
 @dataclass
@@ -80,15 +87,29 @@ def _first_tag(tags, key: str, default: str) -> str:
     return str(val).strip() or default
 
 
-def scan_library(folder: Path) -> list[Track]:
+def scan_library(folder: Path, max_tracks: int = 5000) -> list[Track]:
     tracks: list[Track] = []
-    if not folder.exists():
+    if not folder.exists() or not folder.is_dir():
         return tracks
 
-    files = sorted(
-        p for p in folder.rglob("*")
-        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS
-    )
+    files: list[Path] = []
+    try:
+        for root, dirs, filenames in os.walk(folder, onerror=lambda _e: None):
+            dirs[:] = sorted(
+                d for d in dirs
+                if not d.startswith(".") and d.lower() not in SKIP_DIRS
+            )
+            for fn in sorted(filenames):
+                p = Path(root) / fn
+                if p.suffix.lower() in SUPPORTED_EXTS:
+                    files.append(p)
+                    if len(files) >= max_tracks:
+                        break
+            if len(files) >= max_tracks:
+                break
+    except Exception:
+        pass
+
     for file_path in files:
         try:
             raw = mutagen.File(file_path)

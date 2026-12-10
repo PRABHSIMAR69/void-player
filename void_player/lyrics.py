@@ -1,8 +1,12 @@
 import bisect
 import hashlib
+import http.client
 import json
 import re
+import socket
+import ssl
 import threading
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -15,6 +19,34 @@ NOISE_RE = re.compile(
     r"\s*[\(\[](?:official|lyric|audio|video|hd|hq|4k|remaster(?:ed)?|feat\.?|ft\.?|explicit|clean|live|visualizer)[^\)\]]*[\)\]]",
     re.IGNORECASE,
 )
+GENERIC_ARTISTS = {
+    "unknown artist", "spotify", "feishin", "chrome",
+    "edge", "firefox", "brave", "zen", "opera", "windows", "media", "mpris",
+}
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        last_err = None
+        for fam, stype, proto, _, addr in infos:
+            sock = None
+            try:
+                sock = socket.socket(fam, stype, proto)
+                sock.settimeout(self.timeout)
+                sock.connect(addr)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+        if last_err is not None:
+            raise last_err
+        super().connect()
 
 
 @dataclass
@@ -86,16 +118,39 @@ def _clean_query_part(val: str) -> str:
     return " ".join(s.split()).strip()
 
 
-def _http_json(url: str):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "void-player/0.2.1 (https://github.com/PRABHSIMAR69/void-player)",
-            "Accept": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=7.0) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+def _http_json(path_and_query: str):
+    headers = {
+        "User-Agent": "void-player/0.2.2 (https://github.com/PRABHSIMAR69/void-player)",
+        "Accept": "application/json",
+    }
+    ctx = ssl.create_default_context()
+    for attempt in range(2):
+        conn = None
+        try:
+            conn = _IPv4HTTPSConnection("lrclib.net", 443, timeout=6.0, context=ctx)
+            conn.request("GET", path_and_query, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200:
+                return json.loads(body.decode("utf-8", errors="ignore"))
+            if resp.status in (400, 404):
+                return None
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.35)
+                continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    try:
+        req = urllib.request.Request("https://lrclib.net" + path_and_query, headers=headers)
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
 
 
 def _parse_lrclib_entry(item: dict) -> LyricsData | None:
@@ -108,14 +163,41 @@ def _parse_lrclib_entry(item: dict) -> LyricsData | None:
     return None
 
 
+def _score_candidate(item: dict, c_title: str, c_artist: str, duration: float) -> int:
+    score = 0
+    if item.get("syncedLyrics"):
+        score += 100
+    t = _clean_query_part(str(item.get("trackName") or "")).lower()
+    a = _clean_query_part(str(item.get("artistName") or "")).lower()
+    if t == c_title.lower():
+        score += 40
+    elif c_title.lower() in t:
+        score += 20
+    if c_artist:
+        al = c_artist.lower()
+        if a == al:
+            score += 40
+        elif al in a or a in al:
+            score += 25
+    if duration > 10:
+        try:
+            diff = abs(float(item.get("duration") or 0) - duration)
+            if diff <= 3.0:
+                score += 25
+            elif diff <= 8.0:
+                score += 10
+        except Exception:
+            pass
+    return score
+
+
 def _fetch_lrclib(title: str, artist: str, album: str, duration: float) -> LyricsData | None:
     c_title = _clean_query_part(title)
     c_artist = _clean_query_part(artist)
-    if not c_title:
+    if not c_title or c_title.lower() == "unknown track":
         return None
 
-    generic_artists = ("unknown artist", "spotify", "feishin", "chrome", "edge", "firefox", "windows", "media")
-    has_artist = bool(c_artist) and c_artist.lower() not in generic_artists
+    has_artist = bool(c_artist) and c_artist.lower() not in GENERIC_ARTISTS
 
     if has_artist:
         params = {"track_name": c_title, "artist_name": c_artist}
@@ -123,35 +205,33 @@ def _fetch_lrclib(title: str, artist: str, album: str, duration: float) -> Lyric
             params["album_name"] = _clean_query_part(album)
         if duration > 10:
             params["duration"] = str(int(round(duration)))
-        try:
-            data = _http_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params))
-            parsed = _parse_lrclib_entry(data)
-            if parsed and parsed.has_synced:
-                return parsed
-        except Exception:
-            pass
+        data = _http_json("/api/get?" + urllib.parse.urlencode(params))
+        parsed = _parse_lrclib_entry(data)
+        if parsed and parsed.has_synced:
+            return parsed
 
     queries = []
     if has_artist:
         queries.append(f"{c_artist} {c_title}")
     queries.append(c_title)
 
-    best_plain = None
+    best_entry: LyricsData | None = None
+    best_score = -1
     for q in queries:
-        try:
-            results = _http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q}))
-            if isinstance(results, list):
-                for item in results[:10]:
-                    parsed = _parse_lrclib_entry(item)
-                    if not parsed:
-                        continue
-                    if parsed.has_synced:
-                        return parsed
-                    if best_plain is None:
-                        best_plain = parsed
-        except Exception:
+        results = _http_json("/api/search?" + urllib.parse.urlencode({"q": q}))
+        if not isinstance(results, list):
             continue
-    return best_plain
+        for item in results[:12]:
+            parsed = _parse_lrclib_entry(item)
+            if not parsed:
+                continue
+            sc = _score_candidate(item, c_title, c_artist if has_artist else "", duration)
+            if sc > best_score:
+                best_score = sc
+                best_entry = parsed
+        if best_entry and best_entry.has_synced and best_score >= 150:
+            return best_entry
+    return best_entry
 
 
 class LyricsManager:
@@ -172,7 +252,6 @@ class LyricsManager:
         try:
             obj = json.loads(p.read_text(encoding="utf-8"))
             if not obj.get("found"):
-                # Clean up legacy negative cache files so tracks always retry
                 p.unlink(missing_ok=True)
                 return None
             synced = [(float(t), str(ln)) for t, ln in obj.get("synced", [])]
