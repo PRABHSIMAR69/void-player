@@ -104,6 +104,12 @@ class WSLBridgeBackend:
     def media_prev(self):
         self._send({"cmd": "media_prev"})
 
+    def media_seek(self, delta_sec: float):
+        self._send({"cmd": "media_seek", "delta": float(delta_sec)})
+
+    def media_cycle_session(self):
+        self._send({"cmd": "media_cycle_session"})
+
     def shutdown(self):
         self._send({"cmd": "quit"})
         try:
@@ -158,6 +164,12 @@ class NativeWindowsBackend:
     def media_prev(self):
         self.engine.dispatch_media_cmd("media_prev")
 
+    def media_seek(self, delta_sec: float):
+        self.engine.dispatch_media_cmd("media_seek", delta_sec)
+
+    def media_cycle_session(self):
+        self.engine.dispatch_media_cmd("media_cycle_session")
+
     def shutdown(self):
         self.engine.shutdown()
 
@@ -187,6 +199,7 @@ class NativeUnixBackend:
         self._m_mask = None
         self._t_mask = None
         self.live_mode = False
+        self.pinned_player: str | None = None
         self.shutdown_flag = False
         self.lock = threading.Lock()
         self._art_cache: dict[str, str] = {}
@@ -203,7 +216,7 @@ class NativeUnixBackend:
         self._emit_devices()
 
     def _norm(self, name: str) -> str:
-        return " ".join(re.sub(r"\(\s*\d+\s*-\s*", "(", name or "").lower().split())
+        return " ".join(re.sub(r"[(]\s*\d+\s*-\s*", "(", name or "").lower().split())
 
     def _list_devs(self) -> list[dict]:
         if self.sd is None:
@@ -248,7 +261,7 @@ class NativeUnixBackend:
 
     def _level_loop(self):
         while not self.shutdown_flag:
-            time.sleep(0.035)
+            time.sleep(0.06)
             if self.stream is not None and not self.paused:
                 self._ensure_fft_masks(self.samplerate)
                 mag = np.abs(np.fft.rfft(self.fft_buf.copy() * self.hann)) / (self.fft_n * 0.5)
@@ -290,13 +303,18 @@ class NativeUnixBackend:
             pass
         return None
 
+    def _pctl_prefix(self) -> list[str]:
+        if self.pinned_player:
+            return ["playerctl", "-p", self.pinned_player]
+        return ["playerctl"]
+
     def _mpris_loop(self):
         has_pctl = (not self.is_macos) and (shutil.which("playerctl") is not None)
         last_key = None
         last_state = None
         while not self.shutdown_flag:
             if not self.live_mode:
-                time.sleep(0.3)
+                time.sleep(0.35)
                 continue
             if not self.is_macos and not has_pctl:
                 if last_state != "err":
@@ -307,8 +325,9 @@ class NativeUnixBackend:
             try:
                 if has_pctl:
                     fmt = "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}"
-                    res = subprocess.run(["playerctl", "metadata", "--format", fmt], capture_output=True, text=True, timeout=1.5)
+                    res = subprocess.run([*self._pctl_prefix(), "metadata", "--format", fmt], capture_output=True, text=True, timeout=1.5)
                     if res.returncode != 0 or not res.stdout.strip():
+                        self.pinned_player = None
                         if last_key is not None or last_state != "empty":
                             last_key = None
                             last_state = "empty"
@@ -361,7 +380,7 @@ class NativeUnixBackend:
                             last_state = state
             except Exception:
                 pass
-            time.sleep(0.5)
+            time.sleep(0.55)
 
     def set_volume(self, volume: float):
         self.volume = float(max(0.0, min(1.0, volume)))
@@ -528,19 +547,35 @@ class NativeUnixBackend:
         if self.is_macos:
             subprocess.Popen(["osascript", "-e", "tell application \"Spotify\" to playpause"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif shutil.which("playerctl"):
-            subprocess.Popen(["playerctl", "play-pause"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen([*self._pctl_prefix(), "play-pause"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def media_next(self):
         if self.is_macos:
             subprocess.Popen(["osascript", "-e", "tell application \"Spotify\" to next track"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif shutil.which("playerctl"):
-            subprocess.Popen(["playerctl", "next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen([*self._pctl_prefix(), "next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def media_prev(self):
         if self.is_macos:
             subprocess.Popen(["osascript", "-e", "tell application \"Spotify\" to previous track"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif shutil.which("playerctl"):
-            subprocess.Popen(["playerctl", "previous"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen([*self._pctl_prefix(), "previous"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def media_seek(self, delta_sec: float):
+        if not self.is_macos and shutil.which("playerctl"):
+            arg = f"{abs(delta_sec):.1f}+" if delta_sec >= 0 else f"{abs(delta_sec):.1f}-"
+            subprocess.Popen([*self._pctl_prefix(), "position", arg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def media_cycle_session(self):
+        if not self.is_macos and shutil.which("playerctl"):
+            try:
+                res = subprocess.run(["playerctl", "-l"], capture_output=True, text=True, timeout=1.0)
+                players = [p.strip() for p in res.stdout.splitlines() if p.strip()]
+                if len(players) > 1:
+                    idx = players.index(self.pinned_player) if self.pinned_player in players else -1
+                    self.pinned_player = players[(idx + 1) % len(players)]
+            except Exception:
+                pass
 
     def shutdown(self):
         self.shutdown_flag = True

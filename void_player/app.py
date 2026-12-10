@@ -1,5 +1,7 @@
 import base64
 import random
+import string
+import sys
 import threading
 import time
 from pathlib import Path
@@ -10,11 +12,11 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Input, Label, ListItem, ListView, Static
+from textual.widgets import Button, Input, Label, ListItem, ListView, Static
 from void_player.animator import BLACK_STYLE, AsciiAnimator
-from void_player.backend import create_backend
-from void_player.config import load_config, save_config
-from void_player.library import Track, extract_cover_bytes, scan_library
+from void_player.backend import create_backend, detect_platform
+from void_player.config import load_config, resolve_music_dir, save_config
+from void_player.library import SUPPORTED_EXTS, Track, extract_cover_bytes, scan_library
 from void_player.themes import THEME_ORDER, resolve_theme
 
 REPEAT_MODES = ["off", "all", "one"]
@@ -37,26 +39,241 @@ def _fuzzy_match(query: str, text: str) -> bool:
     return all(ch in it for ch in q)
 
 
+def _quick_roots() -> list[tuple[str, Path]]:
+    roots: list[tuple[str, Path]] = []
+    for label, p in [
+        ("Music", Path.home() / "Music"),
+        ("Downloads", Path.home() / "Downloads"),
+        ("Home", Path.home()),
+    ]:
+        if p.exists():
+            roots.append((label, p))
+    if sys.platform == "win32":
+        for ch in string.ascii_uppercase:
+            dp = Path(f"{ch}:/")
+            if dp.exists():
+                roots.append((f"Drive {ch}:", dp))
+    elif detect_platform() == "wsl":
+        for ch in ("c", "d", "e", "f"):
+            dp = Path(f"/mnt/{ch}")
+            if dp.exists():
+                roots.append((f"Win {ch.upper()}:", dp))
+    return roots
+
+
+class MiniBtn(Button):
+    can_focus = False
+
+
 class AsciiCanvas(Widget):
     def __init__(self, visualizer: AsciiAnimator, **kwargs):
         super().__init__(**kwargs)
         self.visualizer = visualizer
         self._strips: list[Strip] = []
 
-    def render_frame(self, bass: float, mid: float, treble: float) -> bool:
+    def render_frame(self, bass: float, mid: float, treble: float, paused: bool = False) -> bool:
         w = self.content_size.width
         h = self.content_size.height
         if w < 16 or h < 8:
             return False
-        self._strips = self.visualizer.render_strips(w, h, bass, mid, treble)
-        self.refresh()
-        return True
+        strips, changed = self.visualizer.render_strips(w, h, bass, mid, treble, paused=paused)
+        self._strips = strips
+        if changed:
+            self.refresh()
+        return changed
 
     def render_line(self, y: int) -> Strip:
         if 0 <= y < len(self._strips):
             return self._strips[y]
         w = max(1, self.content_size.width)
         return Strip([Segment(" " * w, BLACK_STYLE)], w)
+
+
+class FolderModal(ModalScreen):
+    CSS = """
+    FolderModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.80);
+    }
+    #folder-box {
+        width: 74;
+        max-width: 94%;
+        height: 24;
+        background: #000000;
+        border: solid #7c3aed;
+        border-title-color: #a78bfa;
+        padding: 1;
+    }
+    #folder-input {
+        height: 3;
+        background: #09090b;
+        color: #ede9fe;
+        border: solid #27272a;
+        margin-bottom: 1;
+    }
+    #dir-list {
+        height: 1fr;
+        background: #000000;
+        scrollbar-color: #3f3f46;
+        scrollbar-background: #000000;
+    }
+    #folder-actions {
+        height: 1;
+        margin-top: 1;
+    }
+    #folder-actions Button {
+        min-width: 14;
+        height: 1;
+        border: none;
+        background: #18181b;
+        color: #ede9fe;
+        margin-right: 1;
+    }
+    #folder-hint {
+        height: 1;
+        color: #71717a;
+        margin-top: 1;
+    }
+    """
+
+    BINDINGS = [
+        ("escape", "cancel", "Cancel"),
+        ("s", "select_current", "Select"),
+        ("backspace", "go_parent", "Parent"),
+        ("j", "down", "Down"),
+        ("k", "up", "Up"),
+    ]
+
+    def __init__(self, current_dir: Path, theme: dict):
+        super().__init__()
+        self.current_dir = current_dir.expanduser().resolve() if current_dir.exists() else Path.home()
+        self.theme_c = theme
+        self.entries: list[Path] = []
+
+    def compose(self) -> ComposeResult:
+        ab = self.theme_c["accent_bright"]
+        with Vertical(id="folder-box"):
+            yield Input(value=str(self.current_dir), placeholder="Type or paste a folder path and press Enter...", id="folder-input")
+            yield ListView(id="dir-list")
+            with Horizontal(id="folder-actions"):
+                yield MiniBtn("Select This Folder", id="btn-folder-select")
+                yield MiniBtn("Cancel", id="btn-folder-cancel")
+            yield Static(
+                f"[bold {ab}]enter[/] open  [bold {ab}]s[/] select current  [bold {ab}]backspace[/] up  [bold {ab}]esc[/] cancel",
+                id="folder-hint",
+            )
+
+    def on_mount(self):
+        box = self.query_one("#folder-box", Vertical)
+        box.styles.border = ("solid", self.theme_c["accent"])
+        box.styles.border_title_color = self.theme_c["accent_bright"]
+        self._load_dir(self.current_dir)
+        self.query_one("#dir-list", ListView).focus()
+
+    def _in_input(self) -> bool:
+        return isinstance(self.focused, Input)
+
+    def _count_audio(self, folder: Path) -> int:
+        n = 0
+        try:
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in SUPPORTED_EXTS:
+                    n += 1
+                    if n >= 99:
+                        break
+        except Exception:
+            pass
+        return n
+
+    def _load_dir(self, path: Path):
+        if not path.exists() or not path.is_dir():
+            return
+        self.current_dir = path.resolve()
+        box = self.query_one("#folder-box", Vertical)
+        audio_here = self._count_audio(self.current_dir)
+        tag = f"{audio_here}+ audio files here" if audio_here >= 99 else f"{audio_here} audio files here"
+        box.border_title = f" select music folder // {tag} "
+
+        inp = self.query_one("#folder-input", Input)
+        inp.value = str(self.current_dir)
+
+        lv = self.query_one("#dir-list", ListView)
+        lv.clear()
+        self.entries = []
+        ac = self.theme_c["accent"]
+        ab = self.theme_c["accent_bright"]
+        mu = self.theme_c["muted"]
+
+        parent = self.current_dir.parent
+        if parent != self.current_dir:
+            self.entries.append(parent)
+            lv.append(ListItem(Label(f"[bold {ab}]..[/]  [{mu}](parent folder)[/]")))
+
+        try:
+            subdirs = sorted(
+                (p for p in self.current_dir.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                key=lambda x: x.name.lower(),
+            )
+        except Exception:
+            subdirs = []
+
+        for d in subdirs[:120]:
+            self.entries.append(d)
+            lv.append(ListItem(Label(f"[{ac}]/[/] {d.name}")))
+
+        for label, root_p in _quick_roots():
+            if root_p.resolve() != self.current_dir:
+                self.entries.append(root_p)
+                lv.append(ListItem(Label(f"[bold {ab}]@[/] {label} [{mu}]({root_p})[/]")))
+
+    @on(ListView.Selected, "#dir-list")
+    def on_dir_picked(self, event: ListView.Selected):
+        idx = event.list_view.index
+        if idx is not None and 0 <= idx < len(self.entries):
+            self._load_dir(self.entries[idx])
+
+    @on(Input.Submitted, "#folder-input")
+    def on_path_submitted(self, event: Input.Submitted):
+        raw = event.value.strip().strip("\"")
+        if not raw:
+            return
+        p = Path(raw).expanduser()
+        if p.exists() and p.is_dir():
+            if p.resolve() == self.current_dir:
+                self.dismiss(("select", self.current_dir))
+            else:
+                self._load_dir(p)
+                self.query_one("#dir-list", ListView).focus()
+
+    @on(Button.Pressed, "#btn-folder-select")
+    def on_btn_select(self):
+        self.action_select_current()
+
+    @on(Button.Pressed, "#btn-folder-cancel")
+    def on_btn_cancel(self):
+        self.action_cancel()
+
+    def action_select_current(self):
+        if self._in_input():
+            return
+        self.dismiss(("select", self.current_dir))
+
+    def action_go_parent(self):
+        if self._in_input():
+            return
+        if self.current_dir.parent != self.current_dir:
+            self._load_dir(self.current_dir.parent)
+
+    def action_cancel(self):
+        self.dismiss(("cancel", None))
+
+    def action_down(self):
+        if not self._in_input():
+            self.query_one("#dir-list", ListView).action_cursor_down()
+
+    def action_up(self):
+        if not self._in_input():
+            self.query_one("#dir-list", ListView).action_cursor_up()
 
 
 class HelpModal(ModalScreen):
@@ -66,9 +283,9 @@ class HelpModal(ModalScreen):
         background: rgba(0, 0, 0, 0.80);
     }
     #help-box {
-        width: 68;
-        max-width: 92%;
-        height: 22;
+        width: 72;
+        max-width: 94%;
+        height: 24;
         background: #000000;
         border: solid #7c3aed;
         border-title-color: #a78bfa;
@@ -100,23 +317,24 @@ class HelpModal(ModalScreen):
         tx = self.theme_c["text"]
         mu = self.theme_c["muted"]
         body = "\n".join([
-            f"[bold {ac}]PLAYBACK[/]",
-            f"  [bold {ab}]enter[/]        play track       [bold {ab}]space[/]     pause / resume",
-            f"  [bold {ab}]n / p[/]        next / prev      [bold {ab}]s[/]         stop",
-            f"  [bold {ab}]left / right[/] seek -/+ 5s      [bold {ab}]+ / -[/]     volume (100% = bit-perfect)",
-            f"  [bold {ab}]z[/]            shuffle toggle   [bold {ab}]o[/]         repeat (off / all / one)",
+            f"[bold {ac}]PLAYBACK & NAVIGATION[/]",
+            f"  [bold {ab}]up / down[/]    browse tracks    [bold {ab}]enter / space[/] play / pause",
+            f"  [bold {ab}]n / p[/]        next / prev      [bold {ab}]s[/]             stop",
+            f"  [bold {ab}]left / right[/] seek -/+ 5s      [bold {ab}]+ / -[/]         volume (100% = bit-perfect)",
+            f"  [bold {ab}]z / o[/]        shuffle / repeat [{mu}]or click |< > || >| - + Dir[/]",
             "",
-            f"[bold {ac}]VISUALS & THEME[/]",
+            f"[bold {ac}]VISUALS & PERFORMANCE[/]",
             f"  [bold {ab}]m[/]            render mode      [{mu}]ascii / halfblock / braille[/]",
             f"  [bold {ab}]v[/]            shader           [{mu}]cover / prism / void[/]",
+            f"  [bold {ab}]e[/]            eco static mode  [{mu}]0% CPU static cover for laptops[/]",
             f"  [bold {ab}]t[/]            color theme      [{mu}]void / adaptive / mono / catppuccin / gruvbox[/]",
-            f"  [bold {ab}][ / ][/]        animation speed  [bold {ab}]f / b[/]     expand canvas / toggle bar",
+            f"  [bold {ab}][ / ][/]        animation speed  [bold {ab}]f / b[/]         expand / toggle bar",
             "",
-            f"[bold {ac}]LIBRARY & SYSTEM[/]",
-            f"  [bold {ab}]l[/]            live sync        [{mu}]Spotify / OS media + cover art[/]",
-            f"  [bold {ab}]/[/]            fuzzy search     [bold {ab}]r[/]         rescan folder",
-            f"  [bold {ab}]d[/]            output device    [{mu}]pick & save preferred DAC[/]",
-            f"  [bold {ab}]j / k[/]        move cursor      [bold {ab}]q[/]         quit [bold {tx}]void-player[/]",
+            f"[bold {ac}]LIVE SYNC, FOLDERS & AUDIO[/]",
+            f"  [bold {ab}]l / tab[/]      live sync / app  [{mu}]Spotify, Feishin, browser, mpv[/]",
+            f"  [bold {ab}]g[/]            pick folder      [{mu}]browse drives & save music dir[/]",
+            f"  [bold {ab}]/[/]            fuzzy search     [bold {ab}]r[/]             rescan folder",
+            f"  [bold {ab}]d[/]            output device    [bold {ab}]q[/]             quit [bold {tx}]void-player[/]",
         ])
         with Vertical(id="help-box"):
             yield Static(body, id="help-body")
@@ -261,9 +479,9 @@ class VoidPlayerApp(App):
         background: #000000;
     }
     #sidebar {
-        width: 24%;
-        min-width: 26;
-        max-width: 40;
+        width: 26%;
+        min-width: 28;
+        max-width: 42;
         height: 100%;
         background: #000000;
     }
@@ -296,6 +514,23 @@ class VoidPlayerApp(App):
         background: #18181b;
         color: #fafafa;
         text-style: bold;
+    }
+    #controls {
+        height: 1;
+        background: #09090b;
+        align: center middle;
+    }
+    #controls Button {
+        min-width: 4;
+        height: 1;
+        border: none;
+        padding: 0 1;
+        background: #09090b;
+        color: #a1a1aa;
+    }
+    #controls Button:hover {
+        background: #18181b;
+        color: #fafafa;
     }
     #deck {
         height: 9;
@@ -336,6 +571,9 @@ class VoidPlayerApp(App):
     BINDINGS = [
         ("space", "toggle_pause", "Pause"),
         ("l", "toggle_live", "Live"),
+        ("tab", "cycle_live_source", "Source"),
+        ("g", "open_folder", "Folder"),
+        ("e", "toggle_eco", "Eco"),
         ("m", "cycle_render", "Render"),
         ("v", "cycle_shader", "Shader"),
         ("t", "cycle_theme", "Theme"),
@@ -350,6 +588,10 @@ class VoidPlayerApp(App):
         ("escape", "close_search", "Clear"),
         ("left", "seek_back", "Back"),
         ("right", "seek_fwd", "Fwd"),
+        ("up", "cursor_up", "Up"),
+        ("down", "cursor_down", "Down"),
+        ("pageup", "page_up", "PageUp"),
+        ("pagedown", "page_down", "PageDown"),
         ("f", "toggle_fullscreen", "Expand"),
         ("b", "toggle_sidebar", "Sidebar"),
         ("]", "speed_up", "Faster"),
@@ -366,7 +608,10 @@ class VoidPlayerApp(App):
     def __init__(self, music_dir: Path | None = None, start_live: bool | None = None):
         super().__init__()
         self.cfg = load_config()
-        self.music_dir = music_dir if music_dir is not None else Path(self.cfg["music_dir"]).expanduser()
+        if music_dir is not None:
+            self.music_dir = music_dir.expanduser()
+        else:
+            self.music_dir = resolve_music_dir(str(self.cfg.get("music_dir", "")))
         self.start_live = start_live if start_live is not None else bool(self.cfg.get("start_live", False))
         self.preferred_dac: str = str(self.cfg.get("preferred_dac", ""))
         self.theme_name: str = str(self.cfg.get("theme", "void"))
@@ -397,7 +642,8 @@ class VoidPlayerApp(App):
         self.live_mode: bool = False
         self.live_title: str = ""
         self.live_artist: str = ""
-        self.live_source: str = "Spotify"
+        self.live_source: str = "Media"
+        self.live_sessions: int = 0
         self.live_state: str = "idle"
         self.live_error: str = ""
         self.is_fullscreen: bool = False
@@ -410,6 +656,7 @@ class VoidPlayerApp(App):
         self.visualizer = AsciiAnimator()
         self.visualizer.set_render_mode(str(self.cfg.get("render_mode", "ascii")))
         self.visualizer.set_mode(str(self.cfg.get("shader", "cover")))
+        self.visualizer.eco_mode = bool(self.cfg.get("eco_mode", False))
         self.visualizer.speed = float(self.cfg.get("speed", 1.25))
         self._ui_tid = threading.get_ident()
         self.backend = create_backend(self._handle_bridge_event, preferred_dac=self.preferred_dac)
@@ -419,25 +666,37 @@ class VoidPlayerApp(App):
             with Vertical(id="sidebar"):
                 yield Input(placeholder="/ filter tracks...", id="search-box", disabled=True)
                 yield ListView(id="track-list")
+                with Horizontal(id="controls"):
+                    yield MiniBtn("|<", id="btn-prev")
+                    yield MiniBtn(">/||", id="btn-play")
+                    yield MiniBtn(">|", id="btn-next")
+                    yield MiniBtn("-", id="btn-vdown")
+                    yield MiniBtn("+", id="btn-vup")
+                    yield MiniBtn("Dir", id="btn-dir")
                 yield Static("", id="deck")
             yield AsciiCanvas(self.visualizer, id="art-pane")
         yield Static("", id="mini-hud")
         yield Static("", id="status-bar")
 
     def on_mount(self):
-        track_list = self.query_one("#track-list", ListView)
-        track_list.border_title = " tracks "
+        self._update_track_border()
         deck = self.query_one("#deck", Static)
         deck.border_title = " deck "
         self.backend.set_volume(self.volume / 100.0)
         self._apply_theme()
         self._rescan_library()
-        track_list.focus()
+        self.query_one("#track-list", ListView).focus()
         if self.start_live:
             self._set_live_mode(True)
-        self.set_timer(0.03, self._tick_animation)
+        self.set_timer(0.05, self._tick_animation)
+
+    def _update_track_border(self):
+        tl = self.query_one("#track-list", ListView)
+        folder_label = self.music_dir.name or str(self.music_dir)
+        tl.border_title = f" {folder_label[:18]} ({len(self.tracks)}) "
 
     def _save_state(self):
+        self.cfg["music_dir"] = str(self.music_dir)
         self.cfg["theme"] = self.theme_name
         self.cfg["render_mode"] = self.visualizer.active_render_mode
         self.cfg["shader"] = self.visualizer.modes[self.visualizer.mode_idx]
@@ -446,6 +705,7 @@ class VoidPlayerApp(App):
         self.cfg["volume"] = self.volume
         self.cfg["shuffle"] = self.shuffle
         self.cfg["repeat"] = self.repeat_mode
+        self.cfg["eco_mode"] = self.visualizer.eco_mode
         save_config(self.cfg)
 
     def _apply_theme(self):
@@ -482,9 +742,10 @@ class VoidPlayerApp(App):
     def _update_canvas_title(self):
         pane = self.query_one("#art-pane", AsciiCanvas)
         prefix = f"live:{self.live_source.lower()}" if self.live_mode else "canvas"
+        eco_tag = " | eco" if self.visualizer.eco_mode else ""
         pane.border_title = (
             f" {prefix} // {self.visualizer.active_mode} "
-            f"| {self.visualizer.active_render_mode} | {self.theme_name} ({self.visualizer.speed:.2f}x) "
+            f"| {self.visualizer.active_render_mode} | {self.theme_name}{eco_tag} ({self.visualizer.speed:.2f}x) "
         )
 
     def _render_status_bar(self):
@@ -492,15 +753,15 @@ class VoidPlayerApp(App):
         ac = self.theme_c["accent"]
         ab = self.theme_c["accent_bright"]
         badge = f"[bold #000000 on {ab}] LIVE [/]" if self.live_mode else f"[bold #000000 on {ac}] VOID [/]"
+        live_hint = f"[bold {ab}]tab[/] app  " if self.live_mode else f"[bold {ab}]g[/] folder  "
         bar.update(
             f"{badge}  "
             f"[bold {ab}]l[/] live  "
-            f"[bold {ab}]/[/] find  "
+            f"{live_hint}"
             f"[bold {ab}]m[/] mode  "
-            f"[bold {ab}]v[/] shader  "
+            f"[bold {ab}]e[/] eco  "
             f"[bold {ab}]t[/] theme  "
             f"[bold {ab}]d[/] dac  "
-            f"[bold {ab}]f[/] expand  "
             f"[bold {ab}]?[/] help  "
             f"[bold {ab}]q[/] quit"
         )
@@ -554,32 +815,37 @@ class VoidPlayerApp(App):
             if not self.live_title:
                 deck.update(
                     f"[bold {ab}]LIVE SYNC[/]\n"
-                    "[#71717a]waiting for media...[/]\n\n"
-                    "[#52525b]press ? for all keys[/]\n"
+                    "[#71717a]waiting for media...[/]\n"
+                    "[#52525b]Feishin: enable Media[/]\n"
+                    "[#52525b]Session in Hotkeys[/]\n"
                     f"{eq}"
                 )
-                hud.update(f"[bold {ab}]LIVE[/]  [#71717a]waiting for media...[/]  {eq}")
+                hud.update(f"[bold {ab}]LIVE[/]  [#71717a]waiting for media (tab: switch app)[/]  {eq}")
                 return
             state_icon = ">" if self.live_state == "playing" else "||" if self.live_state == "paused" else "[]"
+            src_extra = f" [tab:{self.live_sessions}]" if self.live_sessions > 1 else ""
+            prog_line = self._progress_str(9) if self.track_dur > 0 else "[#52525b]tab: switch media app[/]"
             deck.update(
                 f"[bold {tx}]{state_icon} {self.live_title[:28]}[/]\n"
                 f"[#a1a1aa]{self.live_artist[:28]}[/]\n"
-                f"[{ab}]{self.live_source}[/{ab}] [#52525b]LIVE SYNC[/]\n\n"
+                f"[{ab}]{self.live_source}[/{ab}][#52525b]{src_extra} LIVE[/]\n"
+                f"{prog_line}\n"
                 f"{eq}"
             )
+            hud_prog = f"  {self._progress_str(10)}" if self.track_dur > 0 else ""
             hud.update(
                 f"[bold {tx}]{state_icon} {self.live_title}[/] "
                 f"[#71717a]- {self.live_artist}[/]  "
-                f"[{ab}]({self.live_source} | LIVE)[/{ab}]  "
+                f"[{ab}]({self.live_source} | LIVE)[/{ab}]{hud_prog}  "
                 f"{eq}"
             )
             return
 
         if not self.current_track:
-            dac_hint = f"dac: {self.preferred_dac[:20]}" if self.preferred_dac else "d: pick DAC | ?: help"
+            dac_hint = f"dac: {self.preferred_dac[:20]}" if self.preferred_dac else "g: pick folder | d: DAC"
             deck.update(
                 "[#71717a]no track loaded[/]\n"
-                "[#52525b]flac/wav/mp3/ogg/opus[/]\n"
+                "[#52525b]g: folder | l: live sync[/]\n"
                 f"[#52525b]{dac_hint}[/]\n"
                 f"{flags}\n"
                 f"{eq}"
@@ -602,19 +868,25 @@ class VoidPlayerApp(App):
         hud.update(
             f"[bold {tx}]{state_icon} {self.current_track.title}[/] "
             f"[#71717a]- {self.current_track.artist}[/]  "
-            f"[{ab}]({self.current_track.quality_badge} | {self.output_mode})[/]  "
+            f"[{ab}]({self.current_track.quality_badge} | {self.output_mode})[/{ab}]  "
             f"{self._progress_str(10)}  {flags}  {eq}"
         )
 
+    def _is_paused(self) -> bool:
+        if self.live_mode:
+            return self.live_state != "playing"
+        return self.playback_state != "playing"
+
     def _tick_animation(self):
         self._frame_scheduled = False
-        if isinstance(self.screen, (DeviceModal, HelpModal)):
-            self.set_timer(0.16, self._tick_animation)
+        if isinstance(self.screen, (DeviceModal, HelpModal, FolderModal)):
+            self.set_timer(0.25, self._tick_animation)
             return
 
         self._frame_start = time.monotonic()
+        paused = self._is_paused()
         pane = self.query_one("#art-pane", AsciiCanvas)
-        did_refresh = pane.render_frame(self.audio_bass, self.audio_mid, self.audio_treble)
+        did_refresh = pane.render_frame(self.audio_bass, self.audio_mid, self.audio_treble, paused=paused)
 
         sig = (
             int(self.audio_bass * 8),
@@ -631,24 +903,30 @@ class VoidPlayerApp(App):
             self._frame_scheduled = True
             self.call_after_refresh(self._schedule_next_frame)
         else:
-            self.set_timer(0.05, self._tick_animation)
+            self.set_timer(0.20, self._tick_animation)
 
     def _schedule_next_frame(self):
         if not self._frame_scheduled:
             return
         self._frame_scheduled = False
+        elapsed = time.monotonic() - self._frame_start
+        if self._is_paused() or (self.visualizer.eco_mode and self.visualizer.active_mode == "cover"):
+            self.set_timer(0.25, self._tick_animation)
+            return
         pane = self.query_one("#art-pane", AsciiCanvas)
         area = pane.content_size.width * pane.content_size.height
-        target = (1.0 / 20.0) if area > 26000 else (1.0 / 30.0)
-        elapsed = time.monotonic() - self._frame_start
-        self.set_timer(max(0.008, target - elapsed), self._tick_animation)
+        base_interval = (1.0 / 14.0) if area > 18000 else (1.0 / 20.0)
+        # Dynamic backpressure so slower laptops & background video never stutter
+        target = max(base_interval, elapsed * 2.4)
+        self.set_timer(max(0.016, target - elapsed), self._tick_animation)
 
     def _refresh_track_list(self, query: str = ""):
         track_list = self.query_one("#track-list", ListView)
         track_list.clear()
         self.filtered_indices = []
+        self._update_track_border()
         if not self.tracks:
-            track_list.append(ListItem(Label("[#52525b]empty (~/Music/FLAC)[/]")))
+            track_list.append(ListItem(Label("[#52525b]empty - press g for folder[/]")))
             return
         ac = self.theme_c["accent"]
         for idx, track in enumerate(self.tracks):
@@ -714,6 +992,35 @@ class VoidPlayerApp(App):
         self.backend.play(self.current_track.path)
         self._deck_dirty = True
 
+    @on(Button.Pressed, "#btn-prev")
+    def on_btn_prev(self):
+        self.action_prev_track()
+
+    @on(Button.Pressed, "#btn-play")
+    def on_btn_play(self):
+        if not self.live_mode and self.current_track is None and self.filtered_indices:
+            tl = self.query_one("#track-list", ListView)
+            idx = tl.index if tl.index is not None and tl.index < len(self.filtered_indices) else 0
+            self._play_index(self.filtered_indices[idx])
+            return
+        self.action_toggle_pause()
+
+    @on(Button.Pressed, "#btn-next")
+    def on_btn_next(self):
+        self.action_next_track()
+
+    @on(Button.Pressed, "#btn-vdown")
+    def on_btn_vdown(self):
+        self.action_vol_down()
+
+    @on(Button.Pressed, "#btn-vup")
+    def on_btn_vup(self):
+        self.action_vol_up()
+
+    @on(Button.Pressed, "#btn-dir")
+    def on_btn_dir(self):
+        self.action_open_folder()
+
     @on(ListView.Selected, "#track-list")
     def on_track_selected(self, event: ListView.Selected):
         idx = event.list_view.index
@@ -750,9 +1057,10 @@ class VoidPlayerApp(App):
             self.audio_bass = float(event.get("bass", 0.0))
             self.audio_mid = float(event.get("mid", 0.0))
             self.audio_treble = float(event.get("treble", 0.0))
-            if not self.live_mode:
-                self.track_pos = float(event.get("pos", self.track_pos))
-                dur = float(event.get("dur", 0.0))
+            pos = float(event.get("pos", self.track_pos))
+            dur = float(event.get("dur", 0.0))
+            if not self.live_mode or dur > 0:
+                self.track_pos = pos
                 if dur > 0:
                     self.track_dur = dur
             return
@@ -766,8 +1074,11 @@ class VoidPlayerApp(App):
             self.live_error = ""
             self.live_title = event.get("title", "")
             self.live_artist = event.get("artist", "")
-            self.live_source = event.get("source", "Spotify")
+            self.live_source = event.get("source", "Media")
+            self.live_sessions = int(event.get("sessions", self.live_sessions or 1))
             self.live_state = event.get("state", "playing")
+            self.track_pos = float(event.get("pos", 0.0))
+            self.track_dur = float(event.get("dur", 0.0))
             if self.live_state != "playing":
                 self.audio_bass = self.audio_mid = self.audio_treble = 0.0
             cover_b64 = event.get("cover_b64")
@@ -785,6 +1096,8 @@ class VoidPlayerApp(App):
             self.live_title = ""
             self.live_artist = ""
             self.live_state = "idle"
+            self.track_pos = 0.0
+            self.track_dur = 0.0
             self.audio_bass = self.audio_mid = self.audio_treble = 0.0
             self._deck_dirty = True
             return
@@ -816,6 +1129,8 @@ class VoidPlayerApp(App):
     def _set_live_mode(self, enabled: bool):
         self.live_mode = enabled
         self.audio_bass = self.audio_mid = self.audio_treble = 0.0
+        self.track_pos = 0.0
+        self.track_dur = 0.0
         self.live_error = ""
         if self.live_mode:
             self.live_title = ""
@@ -824,6 +1139,7 @@ class VoidPlayerApp(App):
         else:
             self.backend.set_live(False)
             if self.current_track:
+                self.track_dur = self.current_track.duration
                 self.visualizer.load_cover(extract_cover_bytes(self.current_track.path))
             else:
                 self.visualizer.load_cover(None)
@@ -831,6 +1147,36 @@ class VoidPlayerApp(App):
         self._render_status_bar()
         self._update_canvas_title()
         self._deck_dirty = True
+
+    def action_open_folder(self):
+        if self._in_search():
+            return
+        self.push_screen(FolderModal(self.music_dir, self.theme_c), self._on_folder_picked)
+
+    def _on_folder_picked(self, result):
+        if not result:
+            return
+        action, picked = result
+        if action == "select" and picked is not None:
+            self.music_dir = Path(picked)
+            self.current_idx = -1
+            self._play_history.clear()
+            self._rescan_library()
+            self._save_state()
+            self._deck_dirty = True
+            self.query_one("#track-list", ListView).focus()
+
+    def action_toggle_eco(self):
+        if self._in_search():
+            return
+        self.visualizer.toggle_eco()
+        self._update_canvas_title()
+        self._save_state()
+
+    def action_cycle_live_source(self):
+        if self._in_search() or not self.live_mode:
+            return
+        self.backend.media_cycle_session()
 
     def action_open_help(self):
         if self._in_search():
@@ -925,11 +1271,19 @@ class VoidPlayerApp(App):
             self._deck_dirty = True
 
     def action_seek_back(self):
-        if not self._in_search() and not self.live_mode:
+        if self._in_search():
+            return
+        if self.live_mode:
+            self.backend.media_seek(-5.0)
+        else:
             self.backend.seek(-5.0)
 
     def action_seek_fwd(self):
-        if not self._in_search() and not self.live_mode:
+        if self._in_search():
+            return
+        if self.live_mode:
+            self.backend.media_seek(5.0)
+        else:
             self.backend.seek(5.0)
 
     def action_toggle_live(self):
@@ -1018,6 +1372,18 @@ class VoidPlayerApp(App):
     def action_cursor_up(self):
         if not self._in_search():
             self.query_one("#track-list", ListView).action_cursor_up()
+
+    def action_page_down(self):
+        if not self._in_search():
+            tl = self.query_one("#track-list", ListView)
+            for _ in range(8):
+                tl.action_cursor_down()
+
+    def action_page_up(self):
+        if not self._in_search():
+            tl = self.query_one("#track-list", ListView)
+            for _ in range(8):
+                tl.action_cursor_up()
 
     def action_toggle_pause(self):
         if self._in_search():

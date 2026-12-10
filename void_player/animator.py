@@ -26,10 +26,12 @@ BLACK_STYLE = Style(color=BLACK_COLOR, bgcolor=BLACK_COLOR)
 class AsciiAnimator:
     def __init__(self):
         self.cover_arr: np.ndarray | None = None
+        self._cover_id: int = 0
         self.modes = ["cover", "prism", "void"]
         self.mode_idx = 0
         self.render_modes = ["ascii", "halfblock", "braille"]
         self.render_idx = 0
+        self.eco_mode: bool = False
         self.smooth_bass = 0.0
         self.slow_bass = 0.0
         self.smooth_mid = 0.0
@@ -48,6 +50,8 @@ class AsciiAnimator:
         self._aspect: float = 1.0
         self._fg_cache: dict[int, Style] = {}
         self._hb_cache: dict[int, Style] = {}
+        self._static_key: tuple | None = None
+        self._static_strips: list[Strip] | None = None
 
     @property
     def active_mode(self) -> str:
@@ -63,17 +67,26 @@ class AsciiAnimator:
     def set_mode(self, name: str):
         if name in self.modes:
             self.mode_idx = self.modes.index(name)
+            self._static_key = None
 
     def set_render_mode(self, name: str):
         if name in self.render_modes:
             self.render_idx = self.render_modes.index(name)
+            self._static_key = None
+
+    def toggle_eco(self) -> bool:
+        self.eco_mode = not self.eco_mode
+        self._static_key = None
+        return self.eco_mode
 
     def cycle_mode(self) -> str:
         self.mode_idx = (self.mode_idx + 1) % len(self.modes)
+        self._static_key = None
         return self.active_mode
 
     def cycle_render_mode(self) -> str:
         self.render_idx = (self.render_idx + 1) % len(self.render_modes)
+        self._static_key = None
         return self.active_render_mode
 
     def adjust_speed(self, delta: float) -> float:
@@ -81,12 +94,14 @@ class AsciiAnimator:
         return self.speed
 
     def load_cover(self, image_bytes: bytes | None):
+        self._cover_id += 1
+        self._static_key = None
         if not image_bytes:
             self.cover_arr = None
             return
         try:
             img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            img = img.resize((512, 512), Image.Resampling.LANCZOS)
+            img = img.resize((360, 360), Image.Resampling.LANCZOS)
             arr = np.asarray(img, dtype=np.float32) / 255.0
             lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
             p96 = float(np.percentile(lum, 96))
@@ -117,7 +132,6 @@ class AsciiAnimator:
             frame = min(1.0, aspect) * 0.94
             self._frame_half = frame
 
-            # Compute tight cell-aligned ROI for cover art so black margins cost 0 CPU
             x_idx = np.flatnonzero(np.abs(xs) <= frame)
             y_idx = np.flatnonzero(np.abs(ys) <= frame)
             if len(x_idx) > 0 and len(y_idx) > 0:
@@ -134,14 +148,15 @@ class AsciiAnimator:
             self._roi_X = self._X[r0:r1, c0:c1]
             self._roi_Y = self._Y[r0:r1, c0:c1]
             rng = np.random.default_rng(29)
-            self._roi_grain = rng.uniform(-1.0, 1.0, size=(16, r1 - r0, c1 - c0)).astype(np.float32)
+            self._roi_grain = rng.uniform(-1.0, 1.0, size=(12, r1 - r0, c1 - c0)).astype(np.float32)
             self._grid_key = key
+            self._static_key = None
         return self._X, self._Y, self._aspect
 
     def _get_fg_style(self, k: int) -> Style:
         style = self._fg_cache.get(k)
         if style is None:
-            if len(self._fg_cache) > 6000:
+            if len(self._fg_cache) > 5000:
                 self._fg_cache.clear()
             style = Style(
                 color=Color.from_rgb((k >> 16) & 255, (k >> 8) & 255, k & 255),
@@ -153,7 +168,7 @@ class AsciiAnimator:
     def _get_hb_style(self, k: int) -> Style:
         style = self._hb_cache.get(k)
         if style is None:
-            if len(self._hb_cache) > 10000:
+            if len(self._hb_cache) > 8000:
                 self._hb_cache.clear()
             fg = (k >> 24) & 0xFFFFFF
             bg = k & 0xFFFFFF
@@ -174,13 +189,19 @@ class AsciiAnimator:
         py = ay + u * dy
         return np.hypot(X - px, Y - py), u
 
-    def _render_cover_roi(self, t: float, bass: float, mid: float, treble: float, punch: float) -> np.ndarray:
+    def _render_cover_roi(self, t: float, bass: float, mid: float, treble: float, punch: float, static: bool = False) -> np.ndarray:
         assert self.cover_arr is not None
         assert self._roi_X is not None and self._roi_Y is not None and self._roi_grain is not None
         h, w, _ = self.cover_arr.shape
         X = self._roi_X
         Y = self._roi_Y
         frame = self._frame_half
+
+        if static:
+            inv = 0.5 / frame
+            ix = np.clip(((X * inv + 0.5) * (w - 1)).astype(np.int32), 0, w - 1)
+            iy = np.clip(((Y * inv + 0.5) * (h - 1)).astype(np.int32), 0, h - 1)
+            return self.cover_arr[iy, ix].copy()
 
         zoom = 1.022 + 0.014 * math.sin(t * 1.8) + 0.026 * bass + 0.050 * punch
         inv = 0.5 / (frame * zoom)
@@ -191,8 +212,8 @@ class AsciiAnimator:
         boost = 1.0 + 0.16 * bass + 0.14 * mid + 0.32 * punch
         out = sampled * boost
 
-        grain_amp = 0.028 + 0.036 * treble + 0.026 * punch
-        grain = self._roi_grain[int(t * 12.0) % 16] * grain_amp
+        grain_amp = 0.026 + 0.034 * treble + 0.024 * punch
+        grain = self._roi_grain[int(t * 10.0) % 12] * grain_amp
         lit = np.max(sampled, axis=-1) > 0.032
         out[lit] += grain[lit, None]
         np.clip(out, 0.0, 1.0, out=out)
@@ -302,11 +323,11 @@ class AsciiAnimator:
         return np.clip(np.stack([red, green, blue], axis=-1), 0.0, 1.0)
 
     def _quant_step(self, area: int, heavy: bool = False) -> int:
-        if area > 30000:
+        if area > 26000:
             return 64 if heavy else 48
-        if area > 16000:
+        if area > 12000:
             return 48 if heavy else 32
-        return 24 if heavy else 16
+        return 32 if heavy else 24
 
     def _encode_ascii(self, rgb: np.ndarray, cols: int, rows: int, row0: int, col0: int) -> list[Strip]:
         sub_rows, sub_cols = rgb.shape[0], rgb.shape[1]
@@ -447,14 +468,22 @@ class AsciiAnimator:
 
         return strips
 
-    def render_strips(self, cols: int, rows: int, bass: float, mid: float, treble: float) -> list[Strip]:
+    def render_strips(self, cols: int, rows: int, bass: float, mid: float, treble: float, paused: bool = False) -> tuple[list[Strip], bool]:
         cols = max(16, cols)
         rows = max(8, rows)
+
+        rmode = self.active_render_mode
+        mode = self.active_mode
+        static_cover = (mode == "cover") and (self.eco_mode or paused)
+        skey = (cols, rows, mode, rmode, self._cover_id, static_cover)
+        if static_cover and self._static_key == skey and self._static_strips is not None:
+            return self._static_strips, False
 
         now = time.monotonic()
         dt = min(now - self.last_tick, 0.1)
         self.last_tick = now
-        self.phase_t += dt * self.speed
+        if not paused:
+            self.phase_t += dt * self.speed
 
         self.smooth_bass = self.smooth_bass * 0.55 + bass * 0.45
         self.slow_bass = self.slow_bass * 0.90 + bass * 0.10
@@ -466,13 +495,11 @@ class AsciiAnimator:
         tr = min(self.smooth_treble * 1.4, 1.0)
         punch = min(max(0.0, self.smooth_bass - self.slow_bass) * 4.5, 1.0)
 
-        rmode = self.active_render_mode
         X, Y, aspect = self._get_grid(cols, rows, rmode)
         t = self.phase_t
-        mode = self.active_mode
 
         if mode == "cover":
-            rgb = self._render_cover_roi(t, b, m, tr, punch)
+            rgb = self._render_cover_roi(t, b, m, tr, punch, static=static_cover)
             _, _, _, _, row0, _, col0, _ = self._roi
         elif mode == "prism":
             rgb = self._render_prism(X, Y, aspect, t, b, m, tr, punch)
@@ -482,7 +509,13 @@ class AsciiAnimator:
             row0, col0 = 0, 0
 
         if rmode == "halfblock":
-            return self._encode_halfblock(rgb, cols, rows, row0, col0)
-        if rmode == "braille":
-            return self._encode_braille(rgb, cols, rows, row0, col0)
-        return self._encode_ascii(rgb, cols, rows, row0, col0)
+            strips = self._encode_halfblock(rgb, cols, rows, row0, col0)
+        elif rmode == "braille":
+            strips = self._encode_braille(rgb, cols, rows, row0, col0)
+        else:
+            strips = self._encode_ascii(rgb, cols, rows, row0, col0)
+
+        if static_cover:
+            self._static_key = skey
+            self._static_strips = strips
+        return strips, True
