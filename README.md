@@ -10,7 +10,8 @@ A minimalist terminal lossless audio player and live audio-reactive ASCII visual
 * **In-App Folder Browser (`g`):** Browse folders and drives directly inside the TUI or paste a path to save your music library.
 * **Bit-Perfect WASAPI Exclusive + WSL2 Bridge:** Uses WASAPI Exclusive on Windows and bridges audio out of WSL2 via `python.exe` without resampling. Native PipeWire/ALSA on Linux and CoreAudio on macOS.
 * **Live Sync (`void live`):** Hooks into Windows Media Controls (SMTC) or Linux MPRIS (`playerctl`) to sync Spotify, Feishin, YouTube/browsers, and mpv with live album art, progress bar, seeking, and `Tab` app switching.
-* **3 Render Modes (`m`) + Eco Mode (`e`):** Switch between `ascii`, `halfblock`, and `braille`, or toggle `e` (Eco static mode, ~0% CPU) for smooth background video playback on laptops.
+* **Floating 60 FPS Desktop Widget (`void-widget`):** Always-on-top frameless widget with ESP/OLED synced lyrics and independent art style (`HD`, `ASCII`, `DOTS`, `PIXEL`) + quality (`Low`/`Med`/`High`/`Ultra`) controls that never shrink UI text.
+* **3 TUI Render Modes (`m`) + Eco Mode (`e`):** Switch between `ascii`, `halfblock`, and `braille`, or toggle `e` (Eco static mode, ~0% CPU) for smooth background video playback on laptops.
 * **5 Dark Themes (`t`):** `void`, `adaptive` (auto-matches the current album cover), `mono`, `catppuccin`, and `gruvbox`.
 * **Hot-Plug DAC Picker (`d`) & Persistent Config:** Detects USB DACs without restarting and saves preferences to `~/.config/void-player/config.toml`.
 
@@ -55,7 +56,8 @@ void-player --doctor
 ## Usage
 
 ```bash
-void-live                # Start directly in Live Sync (also works: void live)
+void-widget              # Launch floating 60 FPS desktop widget + synced lyrics
+void-live                # Start TUI in Live Sync (also works: void live)
 void-player              # Open local library (press g to pick any folder)
 void-player ~/Music      # Open a specific folder directly
 ```

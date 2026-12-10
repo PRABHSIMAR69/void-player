@@ -50,7 +50,8 @@ Write-Host ""
 if (Get-Command void-player -ErrorAction SilentlyContinue) {
     $ver = & void-player --version
     Write-Host "$ver is ready!" -ForegroundColor Green
-    Write-Host "Run:  void-live       (Spotify / Feishin / Browser Live Sync)" -ForegroundColor Cyan
+    Write-Host "Run:  void-widget     (Floating 60 FPS Desktop Widget + Synced Lyrics)" -ForegroundColor Cyan
+    Write-Host "Run:  void-live       (TUI Live Sync for Spotify / Feishin / Browser)" -ForegroundColor Cyan
     Write-Host "Run:  void-player     (Local FLAC / MP3 / WAV player)" -ForegroundColor Cyan
 } else {
     Write-Host "Installed! Restart your terminal, or run:  python -m void_player --live" -ForegroundColor Yellow
