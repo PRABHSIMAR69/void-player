@@ -1,5 +1,6 @@
 import base64
 import random
+import threading
 import time
 from pathlib import Path
 from rich.segment import Segment
@@ -410,6 +411,7 @@ class VoidPlayerApp(App):
         self.visualizer.set_render_mode(str(self.cfg.get("render_mode", "ascii")))
         self.visualizer.set_mode(str(self.cfg.get("shader", "cover")))
         self.visualizer.speed = float(self.cfg.get("speed", 1.25))
+        self._ui_tid = threading.get_ident()
         self.backend = create_backend(self._handle_bridge_event, preferred_dac=self.preferred_dac)
 
     def compose(self) -> ComposeResult:
@@ -732,7 +734,15 @@ class VoidPlayerApp(App):
         self.query_one("#track-list", ListView).focus()
 
     def _handle_bridge_event(self, event: dict):
-        self.call_from_thread(self._update_status, event)
+        if not self.is_running:
+            return
+        if threading.get_ident() == self._ui_tid:
+            self._update_status(event)
+        else:
+            try:
+                self.call_from_thread(self._update_status, event)
+            except Exception:
+                pass
 
     def _update_status(self, event: dict):
         kind = event.get("event")

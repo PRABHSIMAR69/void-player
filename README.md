@@ -13,32 +13,38 @@ A minimalist terminal lossless audio player and live audio-reactive ASCII visual
 * **5 Dark Themes (`t`):** `void`, `adaptive` (auto-extracts the dominant accent color from the current album cover), `mono`, `catppuccin`, and `gruvbox`.
 * **Hot-Plug DAC Picker (`d`) & Persistent Config:** Detects newly plugged USB DACs without restarting and saves your preferred DAC, theme, render mode, volume, shuffle, and repeat settings to `~/.config/void-player/config.toml`.
 
-## Quick Start (One-Command Run or Install)
+## One-Command Install
 
-Instant run without permanent install (requires `uv`):
+**Windows (PowerShell — works out of the box, auto-configures PATH):**
 
-```bash
-uvx --from git+https://github.com/PRABHSIMAR69/void-player.git void-player --live
+```powershell
+irm https://raw.githubusercontent.com/PRABHSIMAR69/void-player/main/install.ps1 | iex
 ```
 
-Permanent one-command install (`uv`, `pipx`, or `pip`):
+*(Use **Windows Terminal** for crisp 24-bit colors and halfblock/braille rendering.)*
+
+**Linux / macOS / WSL2:**
 
 ```bash
-uv tool install git+https://github.com/PRABHSIMAR69/void-player.git
-# or
-pipx install git+https://github.com/PRABHSIMAR69/void-player.git
-# or
-pip install git+https://github.com/PRABHSIMAR69/void-player.git
+curl -fsSL https://raw.githubusercontent.com/PRABHSIMAR69/void-player/main/install.sh | sh
+```
+
+**Manual install (with `uv`, `pipx`, or `pip`):**
+
+```bash
+pip install https://github.com/PRABHSIMAR69/void-player/archive/refs/heads/main.zip
+# If `void` is not on PATH, run via Python:
+python -m void_player --live
 ```
 
 ### Platform Notes
 
 | Platform | Extra Setup |
 | :--- | :--- |
-| **Windows** | None. WASAPI audio and SMTC Live Sync install automatically. |
+| **Windows** | None. WASAPI audio, SMTC Live Sync, and PATH are configured automatically by `install.ps1`. |
 | **macOS** | None. Uses CoreAudio and AppleScript for Spotify Live Sync. |
 | **Linux** | Install `libportaudio2` for local audio and `playerctl` (optional) for Spotify / MPRIS Live Sync. |
-| **WSL2** | Run `void-player --setup-wsl` once to install the Windows bridge packages via `python.exe`. |
+| **WSL2** | `install.sh` auto-runs `void-player --setup-wsl` to install the Windows bridge packages via `python.exe`. |
 
 Run diagnostics anytime to verify your audio backend and detected DACs:
 
@@ -49,10 +55,10 @@ void-player --doctor
 ## Usage
 
 ```bash
+void live                # Start directly in Spotify / OS Live Sync mode
 void-player              # Open local library (default: ~/Music/FLAC)
 void-player ~/Music      # Open a specific folder
-void-player --live       # Start directly in Spotify / OS Live Sync mode
-void live                # Short alias for Live Sync
+python -m void_player    # Fallback launcher if Scripts is not on PATH
 ```
 
 ## Keybindings
