@@ -66,6 +66,10 @@ class AsciiAnimator:
         self._hb_cache: dict[int, Style] = {}
         self._static_key: tuple | None = None
         self._static_strips: list[Strip] | None = None
+        self._row_sig: tuple | None = None
+        self._prev_keys: np.ndarray | None = None
+        self._prev_aux: np.ndarray | None = None
+        self._prev_strips: list[Strip] | None = None
 
     @property
     def active_mode(self) -> str:
@@ -78,29 +82,33 @@ class AsciiAnimator:
     def active_render_mode(self) -> str:
         return self.render_modes[self.render_idx]
 
+    def _reset_caches(self):
+        self._static_key = None
+        self._row_sig = None
+
     def set_mode(self, name: str):
         if name in self.modes:
             self.mode_idx = self.modes.index(name)
-            self._static_key = None
+            self._reset_caches()
 
     def set_render_mode(self, name: str):
         if name in self.render_modes:
             self.render_idx = self.render_modes.index(name)
-            self._static_key = None
+            self._reset_caches()
 
     def toggle_eco(self) -> bool:
         self.eco_mode = not self.eco_mode
-        self._static_key = None
+        self._reset_caches()
         return self.eco_mode
 
     def cycle_mode(self) -> str:
         self.mode_idx = (self.mode_idx + 1) % len(self.modes)
-        self._static_key = None
+        self._reset_caches()
         return self.active_mode
 
     def cycle_render_mode(self) -> str:
         self.render_idx = (self.render_idx + 1) % len(self.render_modes)
-        self._static_key = None
+        self._reset_caches()
         return self.active_render_mode
 
     def adjust_speed(self, delta: float) -> float:
@@ -109,7 +117,7 @@ class AsciiAnimator:
 
     def load_cover(self, image_bytes: bytes | None):
         self._cover_id += 1
-        self._static_key = None
+        self._reset_caches()
         if not image_bytes:
             self.cover_arr = None
             return
@@ -166,7 +174,7 @@ class AsciiAnimator:
             rng = np.random.default_rng(29)
             self._roi_grain = rng.uniform(-1.0, 1.0, size=(12, r1 - r0, c1 - c0)).astype(np.float32)
             self._grid_key = key
-            self._static_key = None
+            self._reset_caches()
         return self._X, self._Y, self._aspect
 
     def _get_dither(self, h: int, w: int) -> np.ndarray:
@@ -182,7 +190,7 @@ class AsciiAnimator:
     def _get_fg_style(self, k: int) -> Style:
         style = self._fg_cache.get(k)
         if style is None:
-            if len(self._fg_cache) > 5000:
+            if len(self._fg_cache) > 6000:
                 self._fg_cache.clear()
             style = Style(
                 color=Color.from_rgb((k >> 16) & 255, (k >> 8) & 255, k & 255),
@@ -194,7 +202,7 @@ class AsciiAnimator:
     def _get_hb_style(self, k: int) -> Style:
         style = self._hb_cache.get(k)
         if style is None:
-            if len(self._hb_cache) > 10000:
+            if len(self._hb_cache) > 12000:
                 self._hb_cache.clear()
             fg = (k >> 24) & 0xFFFFFF
             bg = k & 0xFFFFFF
@@ -239,7 +247,7 @@ class AsciiAnimator:
         out = sampled * boost
 
         if self.active_render_mode != "halfblock":
-            grain_amp = 0.026 + 0.034 * treble + 0.024 * punch
+            grain_amp = 0.024 + 0.032 * treble + 0.022 * punch
             grain = self._roi_grain[int(t * 10.0) % 12] * grain_amp
             lit = np.max(sampled, axis=-1) > 0.032
             out[lit] += grain[lit, None]
@@ -356,7 +364,7 @@ class AsciiAnimator:
             return 24 if heavy else 24
         return 12 if heavy else 16
 
-    def _encode_ascii(self, rgb: np.ndarray, cols: int, rows: int, row0: int, col0: int) -> list[Strip]:
+    def _encode_ascii(self, rgb: np.ndarray, cols: int, rows: int, row0: int, col0: int) -> tuple[list[Strip], bool]:
         sub_rows, sub_cols = rgb.shape[0], rgb.shape[1]
         lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
         char_idx = np.clip((lum * RAMP_MAX).astype(np.int32), 0, RAMP_MAX)
@@ -368,6 +376,18 @@ class AsciiAnimator:
         keys = (q[..., 0] << 16) | (q[..., 1] << 8) | q[..., 2]
         keys[char_idx <= 1] = -1
 
+        sig = ("ascii", cols, rows, row0, col0, sub_rows, sub_cols)
+        can_reuse = self._row_sig == sig and self._prev_keys is not None and self._prev_aux is not None and self._prev_strips is not None
+        if can_reuse:
+            diff_rows = np.any((keys != self._prev_keys) | (char_idx != self._prev_aux), axis=1)
+            if not np.any(diff_rows):
+                return self._prev_strips, False
+            strips = list(self._prev_strips)
+        else:
+            blank_strip = Strip([Segment(" " * cols, BLACK_STYLE)], cols)
+            strips = [blank_strip] * rows
+            diff_rows = np.ones(sub_rows, dtype=bool)
+
         char_bytes = RAMP_BYTES[char_idx]
         char_bytes[char_idx <= 1] = 32
         flat_str = char_bytes.tobytes().decode("ascii")
@@ -378,10 +398,10 @@ class AsciiAnimator:
         right_seg = Segment(" " * right_pad, BLACK_STYLE) if right_pad > 0 else None
         get_style = self._get_fg_style
 
-        strips: list[Strip] = [blank_strip] * rows
-        for r_i in range(sub_rows):
+        for r_i in np.flatnonzero(diff_rows).tolist():
             row_keys = keys[r_i]
             if row_keys[0] == -1 and bool(np.all(row_keys == -1)):
+                strips[row0 + r_i] = blank_strip
                 continue
             row_str = flat_str[r_i * sub_cols : (r_i + 1) * sub_cols]
             changes = np.flatnonzero(row_keys[1:] != row_keys[:-1]) + 1
@@ -397,9 +417,13 @@ class AsciiAnimator:
                 segs.append(right_seg)
             strips[row0 + r_i] = Strip(segs, cols)
 
-        return strips
+        self._row_sig = sig
+        self._prev_keys = keys
+        self._prev_aux = char_idx
+        self._prev_strips = strips
+        return strips, True
 
-    def _encode_halfblock(self, rgb: np.ndarray, cols: int, rows: int, row0: int, col0: int) -> list[Strip]:
+    def _encode_halfblock(self, rgb: np.ndarray, cols: int, rows: int, row0: int, col0: int) -> tuple[list[Strip], bool]:
         sub_rows = rgb.shape[0] // 2
         sub_cols = rgb.shape[1]
         lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
@@ -415,16 +439,28 @@ class AsciiAnimator:
         bot_k = (bot[..., 0].astype(np.int64) << 16) | (bot[..., 1].astype(np.int64) << 8) | bot[..., 2].astype(np.int64)
         keys = (top_k << 24) | bot_k
 
+        sig = ("halfblock", cols, rows, row0, col0, sub_rows, sub_cols)
+        can_reuse = self._row_sig == sig and self._prev_keys is not None and self._prev_strips is not None
+        if can_reuse:
+            diff_rows = np.any(keys != self._prev_keys, axis=1)
+            if not np.any(diff_rows):
+                return self._prev_strips, False
+            strips = list(self._prev_strips)
+        else:
+            blank_strip = Strip([Segment(" " * cols, BLACK_STYLE)], cols)
+            strips = [blank_strip] * rows
+            diff_rows = np.ones(sub_rows, dtype=bool)
+
         blank_strip = Strip([Segment(" " * cols, BLACK_STYLE)], cols)
         left_seg = Segment(" " * col0, BLACK_STYLE) if col0 > 0 else None
         right_pad = cols - (col0 + sub_cols)
         right_seg = Segment(" " * right_pad, BLACK_STYLE) if right_pad > 0 else None
         get_hb = self._get_hb_style
 
-        strips: list[Strip] = [blank_strip] * rows
-        for r_i in range(sub_rows):
+        for r_i in np.flatnonzero(diff_rows).tolist():
             row_keys = keys[r_i]
             if row_keys[0] == 0 and bool(np.all(row_keys == 0)):
+                strips[row0 + r_i] = blank_strip
                 continue
             changes = np.flatnonzero(row_keys[1:] != row_keys[:-1]) + 1
             segs: list[Segment] = [left_seg] if left_seg is not None else []
@@ -441,9 +477,13 @@ class AsciiAnimator:
                 segs.append(right_seg)
             strips[row0 + r_i] = Strip(segs, cols)
 
-        return strips
+        self._row_sig = sig
+        self._prev_keys = keys
+        self._prev_aux = None
+        self._prev_strips = strips
+        return strips, True
 
-    def _encode_braille(self, rgb: np.ndarray, cols: int, rows: int, row0: int, col0: int) -> list[Strip]:
+    def _encode_braille(self, rgb: np.ndarray, cols: int, rows: int, row0: int, col0: int) -> tuple[list[Strip], bool]:
         sub_rows = rgb.shape[0] // 4
         sub_cols = rgb.shape[1] // 2
         lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
@@ -469,6 +509,18 @@ class AsciiAnimator:
         keys = (q[..., 0] << 16) | (q[..., 1] << 8) | q[..., 2]
         keys[bmask == 0] = -1
 
+        sig = ("braille", cols, rows, row0, col0, sub_rows, sub_cols)
+        can_reuse = self._row_sig == sig and self._prev_keys is not None and self._prev_aux is not None and self._prev_strips is not None
+        if can_reuse:
+            diff_rows = np.any((keys != self._prev_keys) | (bmask != self._prev_aux), axis=1)
+            if not np.any(diff_rows):
+                return self._prev_strips, False
+            strips = list(self._prev_strips)
+        else:
+            blank_strip = Strip([Segment(" " * cols, BLACK_STYLE)], cols)
+            strips = [blank_strip] * rows
+            diff_rows = np.ones(sub_rows, dtype=bool)
+
         blank_strip = Strip([Segment(" " * cols, BLACK_STYLE)], cols)
         left_seg = Segment(" " * col0, BLACK_STYLE) if col0 > 0 else None
         right_pad = cols - (col0 + sub_cols)
@@ -476,10 +528,10 @@ class AsciiAnimator:
         get_style = self._get_fg_style
         btable = BRAILLE_CHARS
 
-        strips: list[Strip] = [blank_strip] * rows
-        for r_i in range(sub_rows):
+        for r_i in np.flatnonzero(diff_rows).tolist():
             row_keys = keys[r_i]
             if row_keys[0] == -1 and bool(np.all(row_keys == -1)):
+                strips[row0 + r_i] = blank_strip
                 continue
             row_str = "".join(btable[m] for m in bmask[r_i].tolist())
             changes = np.flatnonzero(row_keys[1:] != row_keys[:-1]) + 1
@@ -495,7 +547,11 @@ class AsciiAnimator:
                 segs.append(right_seg)
             strips[row0 + r_i] = Strip(segs, cols)
 
-        return strips
+        self._row_sig = sig
+        self._prev_keys = keys
+        self._prev_aux = bmask
+        self._prev_strips = strips
+        return strips, True
 
     def render_strips(self, cols: int, rows: int, bass: float, mid: float, treble: float, paused: bool = False) -> tuple[list[Strip], bool]:
         cols = max(16, cols)
@@ -538,13 +594,13 @@ class AsciiAnimator:
             row0, col0 = 0, 0
 
         if rmode == "halfblock":
-            strips = self._encode_halfblock(rgb, cols, rows, row0, col0)
+            strips, changed = self._encode_halfblock(rgb, cols, rows, row0, col0)
         elif rmode == "braille":
-            strips = self._encode_braille(rgb, cols, rows, row0, col0)
+            strips, changed = self._encode_braille(rgb, cols, rows, row0, col0)
         else:
-            strips = self._encode_ascii(rgb, cols, rows, row0, col0)
+            strips, changed = self._encode_ascii(rgb, cols, rows, row0, col0)
 
         if static_cover:
             self._static_key = skey
             self._static_strips = strips
-        return strips, True
+        return strips, changed

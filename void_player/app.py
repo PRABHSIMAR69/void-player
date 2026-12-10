@@ -326,7 +326,7 @@ class HelpModal(ModalScreen):
             f"  [bold {ab}]z / o[/]       shuffle / repeat  [{mu}]or click sidebar controls[/]",
             "",
             f"[bold {ac}]VISUALS & LYRICS[/]",
-            f"  [bold {ab}]y[/]           synced lyrics     [{mu}]local .lrc + LRCLIB OLED bar[/]",
+            f"  [bold {ab}]y[/]           synced lyrics     [{mu}]local .lrc + LRCLIB (,/. sync)[/]",
             f"  [bold {ab}]m[/]           render mode       [{mu}]halfblock / ascii / braille[/]",
             f"  [bold {ab}]v[/]           shader            [{mu}]cover / prism / void[/]",
             f"  [bold {ab}]e[/]           eco static mode   [{mu}]0% CPU static cover[/]",
@@ -590,6 +590,8 @@ class VoidPlayerApp(App):
         ("l", "toggle_live", "Live"),
         ("tab", "cycle_live_source", "Source"),
         ("y", "toggle_lyrics", "Lyrics"),
+        ("comma", "lyric_earlier", "Sync-"),
+        ("full_stop", "lyric_later", "Sync+"),
         ("g", "open_folder", "Folder"),
         ("e", "toggle_eco", "Eco"),
         ("m", "cycle_render", "Render"),
@@ -679,6 +681,10 @@ class VoidPlayerApp(App):
         self._lyrics_req_id: int = 0
         self._last_lyric_sig: tuple = ()
         self._last_lyric_key: tuple = ()
+        self.lyric_offset: float = 0.0
+        self._fps: float = 0.0
+        self._fps_frames: int = 0
+        self._fps_ts: float = time.monotonic()
 
         self.visualizer = AsciiAnimator()
         self.visualizer.set_render_mode(str(self.cfg.get("render_mode", "halfblock")))
@@ -722,7 +728,8 @@ class VoidPlayerApp(App):
         self.query_one("#track-list", ListView).focus()
         if self.start_live:
             self._set_live_mode(True)
-        self.set_timer(0.05, self._tick_animation)
+        self.set_interval(0.05, self._tick_lyrics)
+        self.set_timer(0.02, self._tick_animation)
 
     def _update_track_border(self):
         tl = self.query_one("#track-list", ListView)
@@ -785,7 +792,7 @@ class VoidPlayerApp(App):
         eco_tag = " | eco" if self.visualizer.eco_mode else ""
         pane.border_title = (
             f" {prefix} // {self.visualizer.active_mode} "
-            f"| {self.visualizer.active_render_mode} | {self.theme_name}{eco_tag} ({self.visualizer.speed:.2f}x) "
+            f"| {self.visualizer.active_render_mode} | {self.theme_name}{eco_tag} ({self._fps:.0f}fps) "
         )
 
     def _render_status_bar(self):
@@ -918,14 +925,15 @@ class VoidPlayerApp(App):
             return
 
         pos = self._current_pos()
-        prev_l, cur_l, next_l, idx = self.lyrics_data.get_window(pos)
-        sig = ("line", idx, self.lyrics_data.source)
+        prev_l, cur_l, next_l, idx = self.lyrics_data.get_window(pos, self.lyric_offset)
+        sig = ("line", idx, self.lyrics_data.source, round(self.lyric_offset, 2))
         if not force and sig == self._last_lyric_sig:
             return
         self._last_lyric_sig = sig
 
         mode_tag = "synced" if self.lyrics_data.has_synced else "plain"
-        lbar.border_title = f" lyrics // {mode_tag} ({self.lyrics_data.source}) "
+        off_s = f" {self.lyric_offset:+.2f}s" if abs(self.lyric_offset) > 0.01 else ""
+        lbar.border_title = f" lyrics // {mode_tag} ({self.lyrics_data.source}){off_s} "
         max_w = max(24, (lbar.content_size.width or 60) - 4)
         p_txt = prev_l[:max_w]
         c_txt = cur_l[:max_w]
@@ -1046,19 +1054,33 @@ class VoidPlayerApp(App):
         else:
             self.set_timer(0.18, self._tick_animation)
 
+    def _tick_lyrics(self):
+        if isinstance(self.screen, (DeviceModal, HelpModal, FolderModal)):
+            return
+        if self.show_lyrics and self.lyrics_data and self.lyrics_data.has_synced:
+            self._render_lyrics(force=False)
+        cur_sec = int(self._current_pos())
+        if self._last_sig and cur_sec != self._last_sig[3]:
+            self._deck_dirty = True
+
     def _schedule_next_frame(self):
         if not self._frame_scheduled:
             return
         self._frame_scheduled = False
-        elapsed = time.monotonic() - self._frame_start
+        now = time.monotonic()
+        elapsed = now - self._frame_start
+        self._fps_frames += 1
+        if now - self._fps_ts >= 1.0:
+            self._fps = self._fps_frames / (now - self._fps_ts)
+            self._fps_frames = 0
+            self._fps_ts = now
+            self._update_canvas_title()
         if self._is_paused() or (self.visualizer.eco_mode and self.visualizer.active_mode == "cover"):
-            self.set_timer(0.20, self._tick_animation)
+            self.set_timer(0.15, self._tick_animation)
             return
-        pane = self.query_one("#art-pane", AsciiCanvas)
-        area = pane.content_size.width * pane.content_size.height
-        base_interval = (1.0 / 14.0) if area > 18000 else (1.0 / 20.0)
-        target = max(base_interval, elapsed * 2.4)
-        self.set_timer(max(0.016, target - elapsed), self._tick_animation)
+        # Target 60 FPS with natural compositor VSync backpressure
+        delay = max(0.002, (1.0 / 60.0) - elapsed)
+        self.set_timer(delay, self._tick_animation)
 
     def _refresh_track_list(self, query: str = ""):
         track_list = self.query_one("#track-list", ListView)
@@ -1320,6 +1342,18 @@ class VoidPlayerApp(App):
         self._render_status_bar()
         self._update_canvas_title()
         self._deck_dirty = True
+
+    def action_lyric_earlier(self):
+        if self._in_search():
+            return
+        self.lyric_offset = round(max(-5.0, self.lyric_offset - 0.25), 2)
+        self._render_lyrics(force=True)
+
+    def action_lyric_later(self):
+        if self._in_search():
+            return
+        self.lyric_offset = round(min(5.0, self.lyric_offset + 0.25), 2)
+        self._render_lyrics(force=True)
 
     def action_toggle_lyrics(self):
         if self._in_search():

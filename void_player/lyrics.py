@@ -5,7 +5,7 @@ import re
 import threading
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -22,6 +22,10 @@ class LyricsData:
     synced: list[tuple[float, str]]
     plain: list[str]
     source: str = ""
+    _times: list[float] = field(init=False, default_factory=list)
+
+    def __post_init__(self):
+        self._times = [t for t, _ in self.synced]
 
     @property
     def has_synced(self) -> bool:
@@ -31,15 +35,14 @@ class LyricsData:
     def has_any(self) -> bool:
         return len(self.synced) > 0 or len(self.plain) > 0
 
-    def active_index(self, pos: float) -> int:
-        if not self.synced:
+    def active_index(self, pos: float, offset: float = 0.0) -> int:
+        if not self._times:
             return -1
-        times = [t for t, _ in self.synced]
-        return bisect.bisect_right(times, pos + 0.18) - 1
+        return bisect.bisect_right(self._times, pos + offset + 0.25) - 1
 
-    def get_window(self, pos: float) -> tuple[str, str, str, int]:
+    def get_window(self, pos: float, offset: float = 0.0) -> tuple[str, str, str, int]:
         if self.synced:
-            idx = self.active_index(pos)
+            idx = self.active_index(pos, offset)
             if idx < 0:
                 nxt = self.synced[0][1] if self.synced else ""
                 return "", "...", nxt, -1
@@ -87,7 +90,7 @@ def _http_json(url: str):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "void-player/0.1.2 (https://github.com/PRABHSIMAR69/void-player)",
+            "User-Agent": "void-player/0.1.3 (https://github.com/PRABHSIMAR69/void-player)",
             "Accept": "application/json",
         },
     )
@@ -111,7 +114,6 @@ def _fetch_lrclib(title: str, artist: str, album: str, duration: float) -> Lyric
     if not c_title:
         return None
 
-    # 1. Exact lookup first
     if c_artist and c_artist.lower() not in ("unknown artist", "spotify", "feishin", "chrome", "edge", "firefox", "windows", "media"):
         params = {"track_name": c_title, "artist_name": c_artist}
         if album:
@@ -126,7 +128,6 @@ def _fetch_lrclib(title: str, artist: str, album: str, duration: float) -> Lyric
         except Exception:
             pass
 
-    # 2. Search fallback (prefers synced lyrics)
     q = f"{c_artist} {c_title}".strip() if c_artist else c_title
     try:
         results = _http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q}))
@@ -194,7 +195,6 @@ class LyricsManager:
             rid = self._req_id
 
         def worker():
-            # Check local .lrc sidecar first
             if track_path is not None:
                 lrc_path = track_path.with_suffix(".lrc")
                 if lrc_path.exists():

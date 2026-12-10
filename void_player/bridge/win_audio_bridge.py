@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import datetime
 import hashlib
 import json
 import queue
@@ -60,6 +61,16 @@ def _create_peak_meter():
         iface = dev.Activate(IAudioMeterInformation._iid_, CLSCTX_ALL, None)
         return cast(iface, POINTER(IAudioMeterInformation))
     except Exception:
+        pass
+    try:
+        from ctypes import POINTER, cast
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+        enum = AudioUtilities.GetDeviceEnumerator()
+        dev = enum.GetDefaultAudioEndpoint(0, 1)
+        iface = dev.Activate(IAudioMeterInformation._iid_, CLSCTX_ALL, None)
+        return cast(iface, POINTER(IAudioMeterInformation))
+    except Exception:
         return None
 
 
@@ -102,6 +113,21 @@ def _td_to_sec(val) -> float:
     if isinstance(dur, (int, float)):
         return max(0.0, float(dur) / 10_000_000.0)
     return 0.0
+
+
+def _dt_to_age_sec(val) -> float | None:
+    if val is None:
+        return None
+    try:
+        if isinstance(val, datetime.datetime):
+            now = datetime.datetime.now(datetime.timezone.utc)
+            dt = val if val.tzinfo is not None else val.replace(tzinfo=datetime.timezone.utc)
+            age = (now - dt).total_seconds()
+            if -5.0 <= age <= 36000.0:
+                return max(0.0, age)
+    except Exception:
+        pass
+    return None
 
 
 def _get_wasapi_info():
@@ -289,6 +315,14 @@ class AudioEngine:
             round(min(1.0, treble * 15.0), 4),
         )
 
+    def _current_live_pos(self) -> float:
+        est = self.live_pos
+        if self.live_playing and self.live_pos_ts > 0.0:
+            est += max(0.0, time.monotonic() - self.live_pos_ts)
+        if self.live_dur > 0.0:
+            est = min(self.live_dur, est)
+        return max(0.0, est)
+
     def _level_loop(self):
         try:
             import comtypes
@@ -296,12 +330,11 @@ class AudioEngine:
         except Exception:
             pass
         meter = None
+        ticks = 0
         prev_val = 0.0
-        sent_zero = False
         while not self.shutdown_flag:
-            time.sleep(0.06)
+            time.sleep(0.033)
             if self.stream is not None and not self.paused:
-                sent_zero = False
                 bass, mid, treble = self._compute_bands()
                 sr = max(self.samplerate, 1)
                 self._emit({
@@ -310,11 +343,12 @@ class AudioEngine:
                     "bass": bass,
                     "mid": mid,
                     "treble": treble,
-                    "pos": round(self.cur_frame / sr, 2),
+                    "pos": round(self.cur_frame / sr, 3),
                     "dur": round(self.total_frames / sr, 2),
                 })
             elif self.live_mode and self.live_playing:
-                if meter is None or self._meter_reset:
+                ticks += 1
+                if meter is None or self._meter_reset or ticks % 180 == 0:
                     self._meter_reset = False
                     meter = _create_peak_meter()
                 val = 0.0
@@ -324,12 +358,6 @@ class AudioEngine:
                     except Exception:
                         meter = None
                         val = 0.0
-                est_pos = self.live_pos
-                if self.live_dur > 0.0 and self.live_pos_ts > 0.0:
-                    est_pos = min(self.live_dur, self.live_pos + max(0.0, time.monotonic() - self.live_pos_ts))
-                if val < 0.002 and sent_zero and self.live_dur <= 0.0:
-                    continue
-                sent_zero = val < 0.002
                 delta = max(0.0, val - prev_val)
                 prev_val = val * 0.7 + prev_val * 0.3
                 self._emit({
@@ -338,7 +366,7 @@ class AudioEngine:
                     "bass": round(min(1.0, val * 0.85 + delta * 1.4), 4),
                     "mid": round(min(1.0, val * 0.68), 4),
                     "treble": round(min(1.0, val * 0.55 + delta * 1.8), 4),
-                    "pos": round(est_pos, 2),
+                    "pos": round(self._current_live_pos(), 3),
                     "dur": round(self.live_dur, 2),
                 })
 
@@ -410,19 +438,21 @@ class AudioEngine:
         self.smtc_manager = manager
         last_key = None
         last_state = None
+        last_tl_sig = None
         last_thumb_hash = ""
         retry_at = 0.0
 
         while not self.shutdown_flag:
             if not self.live_mode:
                 self.live_playing = False
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.30)
                 continue
 
             if self.reset_smtc:
                 self.reset_smtc = False
                 last_key = None
                 last_state = None
+                last_tl_sig = None
                 last_thumb_hash = ""
                 retry_at = 0.0
 
@@ -433,11 +463,12 @@ class AudioEngine:
                     self.live_playing = False
                     self.live_pos = 0.0
                     self.live_dur = 0.0
+                    last_tl_sig = None
                     if last_key is not None or last_state != "empty":
                         last_key = None
                         last_state = "empty"
                         self._emit({"event": "live_empty"})
-                    await asyncio.sleep(0.6)
+                    await asyncio.sleep(0.45)
                     continue
 
                 app_id = session.source_app_user_model_id or ""
@@ -451,15 +482,6 @@ class AudioEngine:
                     state = "stopped"
                 self.live_playing = state == "playing"
 
-                try:
-                    tl = session.get_timeline_properties()
-                    if tl is not None:
-                        self.live_pos = _td_to_sec(getattr(tl, "position", None))
-                        self.live_dur = _td_to_sec(getattr(tl, "end_time", None))
-                        self.live_pos_ts = time.monotonic()
-                except Exception:
-                    pass
-
                 info = await session.try_get_media_properties_async()
                 title = (info.title or "").strip() if info else ""
                 artist = (info.artist or "").strip() if info else ""
@@ -467,7 +489,32 @@ class AudioEngine:
                 key = (app_id, title, artist, album)
 
                 if key != last_key:
-                    await asyncio.sleep(0.20)
+                    last_tl_sig = None
+
+                # Only resync timeline when SMTC actually publishes a new snapshot
+                try:
+                    tl = session.get_timeline_properties()
+                    if tl is not None:
+                        raw_pos = _td_to_sec(getattr(tl, "position", None))
+                        raw_dur = _td_to_sec(getattr(tl, "end_time", None))
+                        raw_upd = getattr(tl, "last_updated_time", None)
+                        tl_sig = (round(raw_pos, 3), round(raw_dur, 3), str(raw_upd), state)
+                        if tl_sig != last_tl_sig:
+                            last_tl_sig = tl_sig
+                            age = _dt_to_age_sec(raw_upd)
+                            est = (raw_pos + age) if (state == "playing" and age is not None) else raw_pos
+                            if raw_dur > 0.0:
+                                est = min(raw_dur, est)
+                            self.live_pos = max(0.0, est)
+                            self.live_dur = raw_dur
+                            self.live_pos_ts = time.monotonic()
+                except Exception:
+                    pass
+
+                cur_pos = self._current_live_pos()
+
+                if key != last_key:
+                    await asyncio.sleep(0.16)
                     info2 = await session.try_get_media_properties_async()
                     cover_b64 = await _read_thumbnail_b64(info2.thumbnail if info2 else None)
                     t_hash = hashlib.md5(cover_b64.encode("ascii")).hexdigest() if cover_b64 else ""
@@ -479,14 +526,14 @@ class AudioEngine:
                         "source": _friendly_source(app_id),
                         "sessions": scount,
                         "state": state,
-                        "pos": round(self.live_pos, 2),
+                        "pos": round(self._current_live_pos(), 3),
                         "dur": round(self.live_dur, 2),
                     }
                     if cover_b64:
                         payload["cover_b64"] = cover_b64
                     self._emit(payload)
                     if not cover_b64 or (last_thumb_hash and t_hash == last_thumb_hash):
-                        retry_at = time.monotonic() + 1.0
+                        retry_at = time.monotonic() + 0.9
                     else:
                         retry_at = 0.0
                     last_key = key
@@ -507,7 +554,7 @@ class AudioEngine:
                             "source": _friendly_source(app_id),
                             "sessions": scount,
                             "state": state,
-                            "pos": round(self.live_pos, 2),
+                            "pos": round(cur_pos, 3),
                             "dur": round(self.live_dur, 2),
                             "cover_b64": cover_b64,
                         })
@@ -521,13 +568,13 @@ class AudioEngine:
                         "source": _friendly_source(app_id),
                         "sessions": scount,
                         "state": state,
-                        "pos": round(self.live_pos, 2),
+                        "pos": round(cur_pos, 3),
                         "dur": round(self.live_dur, 2),
                     })
             except Exception:
                 pass
 
-            await asyncio.sleep(0.55)
+            await asyncio.sleep(0.25)
 
     async def _do_media_cmd(self, action: str, delta: float = 0.0):
         if action == "media_cycle_session":
@@ -559,10 +606,7 @@ class AudioEngine:
             elif action == "media_prev":
                 await session.try_skip_previous_async()
             elif action == "media_seek":
-                est = self.live_pos
-                if self.live_playing and self.live_pos_ts > 0.0:
-                    est += max(0.0, time.monotonic() - self.live_pos_ts)
-                target = max(0.0, est + delta)
+                target = max(0.0, self._current_live_pos() + delta)
                 if self.live_dur > 0.0:
                     target = min(self.live_dur, target)
                 await session.try_change_playback_position_async(int(target * 10_000_000))
