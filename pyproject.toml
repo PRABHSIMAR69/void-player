@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "void-player"
+version = "0.1.0"
+description = "Minimalist TUI lossless audio player and live audio-reactive ASCII visualizer"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = ["tui", "music", "flac", "ascii", "visualizer", "wasapi", "spotify", "textual"]
+dependencies = [
+    "textual>=0.80.0",
+    "mutagen>=1.47.0",
+    "numpy>=1.26.0",
+    "pillow>=10.0.0",
+    "sounddevice>=0.4.6",
+    "soundfile>=0.12.1",
+    "winrt-Windows.Media.Control>=2.0.0; sys_platform == \"win32\"",
+    "winrt-Windows.Storage.Streams>=2.0.0; sys_platform == \"win32\"",
+    "winrt-Windows.Foundation>=2.0.0; sys_platform == \"win32\"",
+    "pycaw>=20240210; sys_platform == \"win32\"",
+]
+
+[project.scripts]
+void-player = "void_player.cli:main"
+void = "void_player.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["void_player*"]

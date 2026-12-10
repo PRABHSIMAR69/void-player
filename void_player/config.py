@@ -1,0 +1,64 @@
+import json
+import tomllib
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".config" / "void-player"
+CONFIG_PATH = CONFIG_DIR / "config.toml"
+
+DEFAULTS = {
+    "music_dir": "~/Music/FLAC",
+    "preferred_dac": "",
+    "theme": "void",
+    "render_mode": "ascii",
+    "shader": "cover",
+    "speed": 1.25,
+    "volume": 100,
+    "shuffle": False,
+    "repeat": "all",
+    "start_live": False,
+}
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    if CONFIG_PATH.exists():
+        try:
+            with CONFIG_PATH.open("rb") as f:
+                raw = tomllib.load(f)
+            for k, default_v in DEFAULTS.items():
+                if k in raw and isinstance(raw[k], type(default_v)):
+                    cfg[k] = raw[k]
+                elif k == "speed" and isinstance(raw.get(k), (int, float)):
+                    cfg[k] = float(raw[k])
+                elif k == "volume" and isinstance(raw.get(k), (int, float)):
+                    cfg[k] = int(max(0, min(100, raw[k])))
+        except Exception:
+            pass
+    else:
+        save_config(cfg)
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        spd = float(cfg.get("speed", 1.25))
+        vol = int(max(0, min(100, cfg.get("volume", 100))))
+        shf = "true" if cfg.get("shuffle", False) else "false"
+        start_live = "true" if cfg.get("start_live", False) else "false"
+        lines = [
+            "# void-player configuration",
+            "music_dir = " + json.dumps(str(cfg.get("music_dir", DEFAULTS["music_dir"]))),
+            "preferred_dac = " + json.dumps(str(cfg.get("preferred_dac", ""))),
+            "theme = " + json.dumps(str(cfg.get("theme", "void"))),
+            "render_mode = " + json.dumps(str(cfg.get("render_mode", "ascii"))),
+            "shader = " + json.dumps(str(cfg.get("shader", "cover"))),
+            f"speed = {spd:.2f}",
+            f"volume = {vol}",
+            f"shuffle = {shf}",
+            "repeat = " + json.dumps(str(cfg.get("repeat", "all"))),
+            f"start_live = {start_live}",
+        ]
+        CONFIG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass

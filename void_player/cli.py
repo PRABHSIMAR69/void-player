@@ -1,0 +1,127 @@
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from void_player import __version__
+from void_player.backend import detect_platform
+
+WSL_WIN_PKGS = [
+    "sounddevice",
+    "soundfile",
+    "numpy",
+    "winrt-Windows.Media.Control",
+    "winrt-Windows.Storage.Streams",
+    "winrt-Windows.Foundation",
+    "pycaw",
+]
+
+
+def _run_setup_wsl() -> int:
+    plat = detect_platform()
+    if plat != "wsl":
+        print(f"Detected platform: {plat} (not WSL2). Nothing to set up.")
+        return 0
+    if shutil.which("python.exe") is None:
+        print("ERROR: python.exe not found in WSL PATH.")
+        print("Install Python 3.11+ on Windows and check Add Python to PATH.")
+        return 1
+    print("Installing Windows WASAPI & SMTC bridge packages via python.exe...")
+    cmd = ["python.exe", "-m", "pip", "install", "--upgrade", *WSL_WIN_PKGS]
+    res = subprocess.run(cmd)
+    if res.returncode == 0:
+        print("Done! Run: void-player --doctor")
+    return res.returncode
+
+
+def _run_doctor() -> int:
+    plat = detect_platform()
+    print(f"void-player v{__version__}")
+    print(f"Platform   : {plat} ({sys.platform})")
+    print(f"Python     : {sys.version.split()[0]}")
+    ok = True
+
+    if plat == "wsl":
+        py_exe = shutil.which("python.exe") or "MISSING"
+        wslp = shutil.which("wslpath") or "MISSING"
+        print(f"python.exe : {py_exe}")
+        print(f"wslpath    : {wslp}")
+        if py_exe == "MISSING" or wslp == "MISSING":
+            ok = False
+        else:
+            probe = (
+                "import importlib.util, sounddevice as sd; "
+                "mods=[\"sounddevice\",\"soundfile\",\"numpy\",\"pycaw\",\"winrt.windows.media.control\"]; "
+                "miss=[m for m in mods if importlib.util.find_spec(m) is None]; "
+                "apis=sd.query_hostapis(); "
+                "w_idx=next((i for i,a in enumerate(apis) if \"wasapi\" in a[\"name\"].lower()), None); "
+                "devs=[d[\"name\"] for d in sd.query_devices() if d[\"max_output_channels\"]>0 and (w_idx is None or d[\"hostapi\"]==w_idx)]; "
+                "print(\"MISSING:\", \",\".join(miss) if miss else \"none\"); "
+                "print(\"DEVICES:\", \" | \".join(devs[:6]) if devs else \"none\")"
+            )
+            res = subprocess.run(["python.exe", "-c", probe], capture_output=True, text=True)
+            if res.returncode != 0:
+                print("Windows bridge check FAILED. Run: void-player --setup-wsl")
+                ok = False
+            else:
+                for line in res.stdout.strip().splitlines():
+                    print(f"WinBridge  : {line}")
+    else:
+        for mod in ("textual", "mutagen", "numpy", "PIL", "sounddevice", "soundfile"):
+            try:
+                __import__(mod)
+                print(f"Module {mod:<11}: OK")
+            except Exception as exc:
+                print(f"Module {mod:<11}: MISSING ({exc})")
+                ok = False
+        if plat == "linux":
+            pctl = shutil.which("playerctl") or "not found (optional, needed for Live Sync)"
+            print(f"playerctl  : {pctl}")
+        try:
+            import sounddevice as sd
+            outs = [d["name"] for d in sd.query_devices() if d["max_output_channels"] > 0]
+            first_out = outs[0] if outs else "none"
+            print(f"Outputs    : {len(outs)} found ({first_out})")
+        except Exception as exc:
+            print(f"Outputs    : ERROR ({exc})")
+            ok = False
+
+    print("Status     : READY" if ok else "Status     : ACTION NEEDED")
+    return 0 if ok else 1
+
+
+def main():
+    argv = list(sys.argv[1:])
+    start_live = None
+    if argv and argv[0] == "live":
+        start_live = True
+        argv = argv[1:]
+    elif argv and argv[0] == "player":
+        argv = argv[1:]
+
+    parser = argparse.ArgumentParser(
+        prog="void-player",
+        description="Minimalist TUI lossless audio player & live ASCII visualizer",
+    )
+    parser.add_argument("music_dir", nargs="?", default=None, help="Folder to scan for audio files")
+    parser.add_argument("--live", action="store_true", help="Start in Spotify / OS Live Sync mode")
+    parser.add_argument("--doctor", action="store_true", help="Verify audio backend, DACs, and dependencies")
+    parser.add_argument("--setup-wsl", action="store_true", help="Install Windows bridge packages from WSL2")
+    parser.add_argument("-V", "--version", action="version", version=f"void-player {__version__}")
+    args = parser.parse_args(argv)
+
+    if args.setup_wsl:
+        raise SystemExit(_run_setup_wsl())
+    if args.doctor:
+        raise SystemExit(_run_doctor())
+
+    if args.live:
+        start_live = True
+
+    from void_player.app import VoidPlayerApp
+    target = Path(args.music_dir).expanduser() if args.music_dir else None
+    VoidPlayerApp(target, start_live=start_live).run()
+
+
+if __name__ == "__main__":
+    main()

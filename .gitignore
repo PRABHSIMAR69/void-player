@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.flac
+*.mp3
+*.wav
+*.ogg
+*.opus
+*.aiff
