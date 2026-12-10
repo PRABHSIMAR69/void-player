@@ -1,5 +1,7 @@
 import base64
 import random
+import shutil
+import subprocess
 import string
 import sys
 import threading
@@ -8,13 +10,14 @@ from pathlib import Path
 from rich.segment import Segment
 from textual import on
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Button, Input, Label, ListItem, ListView, Static
 from void_player.animator import BLACK_STYLE, AsciiAnimator
-from void_player.backend import create_backend, detect_platform
+from void_player.backend import create_backend, detect_platform, to_windows_path
 from void_player.config import load_config, resolve_music_dir, save_config
 from void_player.library import SUPPORTED_EXTS, Track, extract_cover_bytes, scan_library
 from void_player.lyrics import LyricsData, LyricsManager
@@ -336,7 +339,8 @@ class HelpModal(ModalScreen):
             f"[bold {ac}]LIVE SYNC, FOLDERS & DAC[/]",
             f"  [bold {ab}]l / tab[/]     live sync / app   [{mu}]Spotify, Feishin, browser[/]",
             f"  [bold {ab}]g[/]           pick folder       [bold {ab}]/ / r[/]        search / rescan",
-            f"  [bold {ab}]d[/]           output DAC        [bold {ab}]q[/]            quit",
+            f"  [bold {ab}]w[/]           desktop widget    [bold {ab}]d[/]            output DAC",
+            f"  [bold {ab}]u[/]           retry lyrics      [bold {ab}]q[/]            quit",
         ])
         with Vertical(id="help-box"):
             yield Static(body, id="help-body")
@@ -588,7 +592,8 @@ class VoidPlayerApp(App):
     BINDINGS = [
         ("space", "toggle_pause", "Pause"),
         ("l", "toggle_live", "Live"),
-        ("tab", "cycle_live_source", "Source"),
+        Binding("tab", "cycle_live_source", "Source", priority=True),
+        ("w", "open_widget", "Widget"),
         ("y", "toggle_lyrics", "Lyrics"),
         ("comma", "lyric_earlier", "Sync-"),
         ("full_stop", "lyric_later", "Sync+"),
@@ -805,6 +810,7 @@ class VoidPlayerApp(App):
             f"{badge}  "
             f"[bold {ab}]l[/] live  "
             f"{live_hint}"
+            f"[bold {ab}]w[/] widget  "
             f"[bold {ab}]y[/] lyrics  "
             f"[bold {ab}]m[/] mode  "
             f"[bold {ab}]e[/] eco  "
@@ -1364,6 +1370,24 @@ class VoidPlayerApp(App):
         if self.show_lyrics:
             self._render_lyrics(force=True)
         self._save_state()
+
+    def action_open_widget(self):
+        if self._in_search():
+            return
+        plat = detect_platform()
+        widget_py = Path(__file__).resolve().parent / "widget.py"
+        try:
+            if plat == "wsl":
+                py_exe = shutil.which("pythonw.exe") or shutil.which("python.exe")
+                if py_exe:
+                    subprocess.Popen([py_exe, to_windows_path(widget_py)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            elif plat == "windows":
+                pyw = shutil.which("pythonw") or sys.executable
+                subprocess.Popen([pyw, str(widget_py)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen([sys.executable, str(widget_py)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception:
+            pass
 
     def action_open_folder(self):
         if self._in_search():

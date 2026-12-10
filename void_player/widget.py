@@ -50,6 +50,27 @@ def _enable_hidpi():
                 pass
 
 
+def _apply_win11_dark_frame(root: tk.Tk, accent_hex: str):
+    if sys.platform != "win32":
+        return
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        dark = ctypes.c_int(1)
+        dwm(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        cap = ctypes.c_int(0x000D0909)
+        dwm(hwnd, 35, ctypes.byref(cap), ctypes.sizeof(cap))
+        txt = ctypes.c_int(0x00E4E4E7)
+        dwm(hwnd, 36, ctypes.byref(txt), ctypes.sizeof(txt))
+        hx = accent_hex.lstrip("#")
+        r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+        bdr = ctypes.c_int((b << 16) | (g << 8) | r)
+        dwm(hwnd, 34, ctypes.byref(bdr), ctypes.sizeof(bdr))
+    except Exception:
+        pass
+
+
 def _load_mono_font(size: int):
     for fp in FONT_CANDIDATES:
         if Path(fp).exists():
@@ -180,7 +201,6 @@ class ArtSurfaceRenderer:
             tex[oy : oy + rendered.shape[0], ox : ox + rendered.shape[1]] = rendered
 
         else:
-            # Crisp vectorized ASCII character rendering independent of UI font size
             ch_map = {"low": (9, 12), "med": (7, 9), "high": (5, 7), "ultra": (4, 5)}
             cw, ch = ch_map[self.quality]
             gw = max(10, size // cw)
@@ -192,7 +212,6 @@ class ArtSurfaceRenderer:
             idx = np.clip((lum * n_ch).astype(np.int32), 0, n_ch)
             idx[lum < 0.045] = 0
             alpha = atlas[idx]
-            # Keep ASCII characters vivid against dark background
             cmax = np.maximum(small.max(axis=-1, keepdims=True), 0.12)
             vivid = np.clip(small * (0.65 + 0.55 / cmax), 0.0, 1.0)
             lit = alpha[..., None] * vivid[:, :, None, None, :]
@@ -231,7 +250,6 @@ class ArtSurfaceRenderer:
         if static:
             return Image.fromarray((np.clip(base, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
 
-        # Smooth 60 FPS beat-reactive zoom and subtle bloom without touching text/UI
         zoom = 1.015 + 0.010 * math.sin(t * 2.1) + 0.025 * bass + 0.045 * punch
         crop = max(16, int(round(size / zoom)))
         margin = (size - crop) // 2
@@ -302,11 +320,13 @@ class VoidWidgetApp:
         self._drag_y = 0
 
         self.root = tk.Tk()
-        self.root.title("void-widget")
-        self.root.overrideredirect(True)
+        self.root.title("void-widget // Live Lyrics")
+        # Real OS window so it appears in Alt+Tab, Taskbar, and can layer over any app/tab
+        self.root.resizable(True, True)
+        self.root.minsize(540, 240)
         self.root.attributes("-topmost", True)
         try:
-            self.root.attributes("-alpha", 0.96)
+            self.root.attributes("-alpha", 0.97)
         except Exception:
             pass
 
@@ -316,7 +336,7 @@ class VoidWidgetApp:
         self.root.configure(bg=self.bg_outer)
 
         self._build_ui()
-        self._apply_layout()
+        self._apply_layout(initial=True)
         self._apply_theme()
         self._bind_events()
 
@@ -335,13 +355,10 @@ class VoidWidgetApp:
         return (fam, size, "bold" if bold else "normal")
 
     def _build_ui(self):
-        self.border_frame = tk.Frame(self.root, bg=self.theme_c["accent"], padx=1, pady=1)
-        self.border_frame.pack(fill="both", expand=True)
-
-        self.card = tk.Frame(self.border_frame, bg=self.bg_outer)
+        self.card = tk.Frame(self.root, bg=self.bg_outer)
         self.card.pack(fill="both", expand=True)
 
-        # Header bar (draggable)
+        # Compact toolbar
         self.header = tk.Frame(self.card, bg=self.bg_card, height=28)
         self.header.pack(fill="x", side="top")
         self.header.pack_propagate(False)
@@ -352,9 +369,8 @@ class VoidWidgetApp:
         self.lbl_src = tk.Label(self.header, text="Waiting for Spotify / Feishin...", bg=self.bg_card, fg="#a1a1aa", font=self._mfont(8))
         self.lbl_src.pack(side="left")
 
-        self.btn_close = self._mk_btn(self.header, "x", self._quit, side="right", padx=(2, 6))
-        self.btn_pin = self._mk_btn(self.header, "Pin*", self._toggle_pin, side="right")
-        self.btn_size = self._mk_btn(self.header, "Size", self._toggle_size, side="right")
+        self.btn_pin = self._mk_btn(self.header, "Pin*", self._toggle_pin, side="right", padx=(2, 6))
+        self.btn_size = self._mk_btn(self.header, "Big", self._toggle_size, side="right")
         self.btn_app = self._mk_btn(self.header, "App", self._cycle_app, side="right")
 
         self.lbl_fps = tk.Label(self.header, text="60fps", bg=self.bg_card, fg="#52525b", font=self._mfont(8))
@@ -367,7 +383,7 @@ class VoidWidgetApp:
         self.art_frame = tk.Frame(self.body, bg=self.theme_c["border"], padx=1, pady=1)
         self.art_frame.pack(side="left", anchor="n")
 
-        self.art_canvas = tk.Canvas(self.art_frame, width=184, height=184, bg="#000000", highlightthickness=0, bd=0)
+        self.art_canvas = tk.Canvas(self.art_frame, width=192, height=192, bg="#000000", highlightthickness=0, bd=0)
         self.art_canvas.pack()
         self._img_item = self.art_canvas.create_image(0, 0, anchor="nw")
 
@@ -375,41 +391,14 @@ class VoidWidgetApp:
         self.right.pack(side="left", fill="both", expand=True, padx=(12, 0))
 
         self.lbl_title = tk.Label(self.right, text="Nothing Playing", bg=self.bg_outer, fg="#fafafa", font=self._font(12, True), anchor="w")
-        self.lbl_title.pack(fill="x")
+        self.lbl_title.pack(side="top", fill="x")
 
         self.lbl_artist = tk.Label(self.right, text="Play a track in Spotify, Feishin, or browser", bg=self.bg_outer, fg="#a1a1aa", font=self._font(9), anchor="w")
-        self.lbl_artist.pack(fill="x", pady=(0, 6))
+        self.lbl_artist.pack(side="top", fill="x", pady=(0, 6))
 
-        # OLED Synced Lyrics panel
-        self.lyr_box = tk.Frame(self.right, bg=self.bg_card, padx=10, pady=6)
-        self.lyr_box.pack(fill="both", expand=True)
-
-        self.lbl_lyr_prev = tk.Label(self.lyr_box, text="", bg=self.bg_card, fg="#52525b", font=self._font(8), anchor="w", justify="left")
-        self.lbl_lyr_prev.pack(fill="x")
-
-        self.lbl_lyr_cur = tk.Label(self.lyr_box, text="Synced lyrics appear here", bg=self.bg_card, fg="#ede9fe", font=self._font(10, True), anchor="w", justify="left")
-        self.lbl_lyr_cur.pack(fill="x", pady=2)
-
-        self.lbl_lyr_next = tk.Label(self.lyr_box, text="", bg=self.bg_card, fg="#71717a", font=self._font(8), anchor="w", justify="left")
-        self.lbl_lyr_next.pack(fill="x")
-
-        # Progress bar + timestamps
-        self.prog_row = tk.Frame(self.right, bg=self.bg_outer)
-        self.prog_row.pack(fill="x", pady=(6, 4))
-
-        self.lbl_pos = tk.Label(self.prog_row, text="00:00", bg=self.bg_outer, fg="#a1a1aa", font=self._mfont(8))
-        self.lbl_pos.pack(side="left")
-
-        self.prog_canvas = tk.Canvas(self.prog_row, height=8, bg=self.bg_outer, highlightthickness=0, bd=0, cursor="hand2")
-        self.prog_canvas.pack(side="left", fill="x", expand=True, padx=6)
-        self.prog_canvas.bind("<Button-1>", self._on_progress_click)
-
-        self.lbl_dur = tk.Label(self.prog_row, text="00:00", bg=self.bg_outer, fg="#71717a", font=self._mfont(8))
-        self.lbl_dur.pack(side="right")
-
-        # Controls + Style/Quality/Theme buttons
+        # Pack controls & progress bar at BOTTOM first so they can never clip off-screen
         self.ctrl_row = tk.Frame(self.right, bg=self.bg_outer)
-        self.ctrl_row.pack(fill="x")
+        self.ctrl_row.pack(side="bottom", fill="x", pady=(4, 0))
 
         self.btn_prev = self._mk_btn(self.ctrl_row, "|<", self._prev_track, side="left")
         self.btn_play = self._mk_btn(self.ctrl_row, ">||", self._toggle_pause, side="left")
@@ -423,6 +412,32 @@ class VoidWidgetApp:
         self.btn_qual = self._mk_btn(self.ctrl_row, "High", self._cycle_quality, side="right")
         self.btn_style = self._mk_btn(self.ctrl_row, "HD", self._cycle_style, side="right")
 
+        self.prog_row = tk.Frame(self.right, bg=self.bg_outer)
+        self.prog_row.pack(side="bottom", fill="x", pady=(6, 2))
+
+        self.lbl_pos = tk.Label(self.prog_row, text="00:00", bg=self.bg_outer, fg="#a1a1aa", font=self._mfont(8))
+        self.lbl_pos.pack(side="left")
+
+        self.prog_canvas = tk.Canvas(self.prog_row, height=8, bg=self.bg_outer, highlightthickness=0, bd=0, cursor="hand2")
+        self.prog_canvas.pack(side="left", fill="x", expand=True, padx=6)
+        self.prog_canvas.bind("<Button-1>", self._on_progress_click)
+
+        self.lbl_dur = tk.Label(self.prog_row, text="00:00", bg=self.bg_outer, fg="#71717a", font=self._mfont(8))
+        self.lbl_dur.pack(side="right")
+
+        # OLED Synced Lyrics panel fills the middle cleanly
+        self.lyr_box = tk.Frame(self.right, bg=self.bg_card, padx=10, pady=6)
+        self.lyr_box.pack(side="top", fill="both", expand=True)
+
+        self.lbl_lyr_prev = tk.Label(self.lyr_box, text="", bg=self.bg_card, fg="#52525b", font=self._font(8), anchor="w", justify="left")
+        self.lbl_lyr_prev.pack(fill="x")
+
+        self.lbl_lyr_cur = tk.Label(self.lyr_box, text="Synced lyrics appear here", bg=self.bg_card, fg="#ede9fe", font=self._font(10, True), anchor="w", justify="left")
+        self.lbl_lyr_cur.pack(fill="x", pady=2)
+
+        self.lbl_lyr_next = tk.Label(self.lyr_box, text="", bg=self.bg_card, fg="#71717a", font=self._font(8), anchor="w", justify="left")
+        self.lbl_lyr_next.pack(fill="x")
+
     def _mk_btn(self, parent, text: str, cmd, side="left", padx=(2, 2)):
         b = tk.Label(parent, text=f" {text} ", bg=self.bg_btn, fg="#d4d4d8", font=self._mfont(8, True), cursor="hand2")
         b.pack(side=side, padx=padx, pady=2)
@@ -432,9 +447,12 @@ class VoidWidgetApp:
         return b
 
     def _bind_events(self):
-        for w in (self.header, self.lbl_badge, self.lbl_src, self.lbl_fps, self.body, self.art_canvas, self.lbl_title, self.lbl_artist):
+        for w in (self.header, self.lbl_badge, self.lbl_src, self.lbl_fps, self.art_canvas):
             w.bind("<ButtonPress-1>", self._start_drag)
             w.bind("<B1-Motion>", self._on_drag)
+
+        for w in (self.lyr_box, self.lbl_lyr_cur):
+            w.bind("<Double-Button-1>", lambda _e: self._retry_lyrics())
 
         self.root.bind("<Escape>", lambda _e: self._quit())
         self.root.bind("q", lambda _e: self._quit())
@@ -450,6 +468,7 @@ class VoidWidgetApp:
         self.root.bind("e", lambda _e: self._toggle_eco())
         self.root.bind("c", lambda _e: self._toggle_size())
         self.root.bind("a", lambda _e: self._toggle_pin())
+        self.root.bind("u", lambda _e: self._retry_lyrics())
         self.root.bind(",", lambda _e: self._nudge_lyrics(-0.25))
         self.root.bind(".", lambda _e: self._nudge_lyrics(0.25))
 
@@ -462,13 +481,13 @@ class VoidWidgetApp:
         y = event.y_root - self._drag_y
         self.root.geometry(f"+{x}+{y}")
 
-    def _apply_layout(self):
+    def _apply_layout(self, initial: bool = False):
         if self.expanded:
-            w, h, art_sz = 820, 344, 292
-            t_sz, a_sz, lc_sz, ls_sz, wrap = 15, 10, 13, 9, 460
+            w, h, art_sz = 860, 380, 296
+            t_sz, a_sz, lc_sz, ls_sz, wrap = 15, 10, 13, 9, 490
         else:
-            w, h, art_sz = 580, 232, 184
-            t_sz, a_sz, lc_sz, ls_sz, wrap = 12, 9, 10, 8, 345
+            w, h, art_sz = 640, 272, 196
+            t_sz, a_sz, lc_sz, ls_sz, wrap = 12, 9, 10, 8, 385
 
         self.art_size = art_sz
         self.art_canvas.configure(width=art_sz, height=art_sz)
@@ -480,12 +499,12 @@ class VoidWidgetApp:
 
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        cur_x = self.root.winfo_x()
-        cur_y = self.root.winfo_y()
-        if cur_x <= 0 and cur_y <= 0:
-            x = max(20, sw - w - 28)
-            y = max(20, sh - h - 72)
+        if initial:
+            x = max(20, sw - w - 36)
+            y = max(20, sh - h - 96)
         else:
+            cur_x = self.root.winfo_x()
+            cur_y = self.root.winfo_y()
             x = min(max(0, cur_x), max(0, sw - w))
             y = min(max(0, cur_y), max(0, sh - h))
         self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -498,12 +517,12 @@ class VoidWidgetApp:
         bd = self.theme_c["border"]
         tx = self.theme_c["text"]
 
-        self.border_frame.configure(bg=ac)
         self.art_frame.configure(bg=bd)
         self.lbl_badge.configure(bg=ab, fg="#000000")
         self.lbl_title.configure(fg=tx)
         self.lbl_lyr_cur.configure(fg=ab)
         self._update_btn_labels()
+        _apply_win11_dark_frame(self.root, ac)
 
     def _update_btn_labels(self):
         self.btn_style.configure(text=f" {self.renderer.style.upper()} ")
@@ -525,7 +544,7 @@ class VoidWidgetApp:
 
     def _toggle_size(self):
         self.expanded = not self.expanded
-        self._apply_layout()
+        self._apply_layout(initial=False)
         self._update_btn_labels()
 
     def _toggle_eco(self):
@@ -563,6 +582,15 @@ class VoidWidgetApp:
 
     def _prev_track(self):
         self.backend.media_prev()
+
+    def _retry_lyrics(self):
+        if not self.title:
+            return
+        self.lyrics_data = None
+        self.lyrics_status = "loading"
+        self._lyric_req_id = self.lyrics_mgr.fetch(self.title, self.artist, self.album, self.track_dur, None, force=True)
+        self._last_lyric_sig = ()
+        self._render_lyrics()
 
     def _nudge_lyrics(self, delta: float):
         self.lyric_offset = round(max(-5.0, min(5.0, self.lyric_offset + delta)), 2)
@@ -641,7 +669,7 @@ class VoidWidgetApp:
                         pass
                 self._update_track_labels()
                 lkey = (self.title.strip(), self.artist.strip())
-                if lkey != self._last_lyric_key:
+                if lkey != self._last_lyric_key or self.lyrics_status == "none":
                     self._last_lyric_key = lkey
                     self.lyrics_data = None
                     self.lyrics_status = "loading"
@@ -664,12 +692,14 @@ class VoidWidgetApp:
 
     def _update_track_labels(self):
         if not self.title:
+            self.root.title("void-widget // Live Lyrics")
             self.lbl_title.configure(text="Nothing Playing")
             self.lbl_artist.configure(text="Play a track in Spotify, Feishin, or browser")
             self.lbl_src.configure(text="Waiting for media...")
             self.btn_play.configure(text=" > ")
             return
-        max_c = 44 if self.expanded else 34
+        self.root.title(f"{self.title} - {self.artist} | void-widget")
+        max_c = 46 if self.expanded else 36
         t_txt = self.title if len(self.title) <= max_c else self.title[: max_c - 1] + "..."
         a_txt = self.artist if len(self.artist) <= max_c else self.artist[: max_c - 1] + "..."
         self.lbl_title.configure(text=t_txt)
@@ -686,7 +716,7 @@ class VoidWidgetApp:
             self._last_lyric_sig = sig
             self.lbl_lyr_prev.configure(text="")
             self.lbl_lyr_cur.configure(text="Play music to stream synced lyrics")
-            self.lbl_lyr_next.configure(text="m: style  r: quality  t: theme  ,/.: sync")
+            self.lbl_lyr_next.configure(text="m: style  r: quality  t: theme  a: pin")
             return
         if self.lyrics_status == "loading":
             sig = ("loading",)
@@ -704,7 +734,7 @@ class VoidWidgetApp:
             self._last_lyric_sig = sig
             self.lbl_lyr_prev.configure(text="")
             self.lbl_lyr_cur.configure(text="No synced lyrics found")
-            self.lbl_lyr_next.configure(text="")
+            self.lbl_lyr_next.configure(text="Press u or double-click here to retry")
             return
 
         pos = self._current_pos()
@@ -778,7 +808,6 @@ class VoidWidgetApp:
             self._render_lyrics()
         self._render_progress_and_eq()
 
-        # Target locked 60 FPS when active, low-power 12 FPS when static/paused
         delay = 80 if static else max(4, int(16 - (time.monotonic() - now) * 1000))
         self.root.after(delay, self._tick)
 

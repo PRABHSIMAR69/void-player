@@ -90,11 +90,11 @@ def _http_json(url: str):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "void-player/0.1.3 (https://github.com/PRABHSIMAR69/void-player)",
+            "User-Agent": "void-player/0.2.1 (https://github.com/PRABHSIMAR69/void-player)",
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=4.5) as resp:
+    with urllib.request.urlopen(req, timeout=7.0) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
@@ -114,7 +114,10 @@ def _fetch_lrclib(title: str, artist: str, album: str, duration: float) -> Lyric
     if not c_title:
         return None
 
-    if c_artist and c_artist.lower() not in ("unknown artist", "spotify", "feishin", "chrome", "edge", "firefox", "windows", "media"):
+    generic_artists = ("unknown artist", "spotify", "feishin", "chrome", "edge", "firefox", "windows", "media")
+    has_artist = bool(c_artist) and c_artist.lower() not in generic_artists
+
+    if has_artist:
         params = {"track_name": c_title, "artist_name": c_artist}
         if album:
             params["album_name"] = _clean_query_part(album)
@@ -128,29 +131,33 @@ def _fetch_lrclib(title: str, artist: str, album: str, duration: float) -> Lyric
         except Exception:
             pass
 
-    q = f"{c_artist} {c_title}".strip() if c_artist else c_title
-    try:
-        results = _http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q}))
-        if isinstance(results, list):
-            best_plain = None
-            for item in results[:8]:
-                parsed = _parse_lrclib_entry(item)
-                if not parsed:
-                    continue
-                if parsed.has_synced:
-                    return parsed
-                if best_plain is None:
-                    best_plain = parsed
-            return best_plain
-    except Exception:
-        pass
-    return None
+    queries = []
+    if has_artist:
+        queries.append(f"{c_artist} {c_title}")
+    queries.append(c_title)
+
+    best_plain = None
+    for q in queries:
+        try:
+            results = _http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q}))
+            if isinstance(results, list):
+                for item in results[:10]:
+                    parsed = _parse_lrclib_entry(item)
+                    if not parsed:
+                        continue
+                    if parsed.has_synced:
+                        return parsed
+                    if best_plain is None:
+                        best_plain = parsed
+        except Exception:
+            continue
+    return best_plain
 
 
 class LyricsManager:
     def __init__(self, on_ready: Callable[[int, LyricsData | None], None]):
         self.on_ready = on_ready
-        self._mem_cache: dict[str, LyricsData | None] = {}
+        self._mem_cache: dict[str, LyricsData] = {}
         self._req_id = 0
         self._lock = threading.Lock()
 
@@ -158,38 +165,42 @@ class LyricsManager:
         raw = f"{_clean_query_part(artist).lower()}||{_clean_query_part(title).lower()}"
         return hashlib.md5(raw.encode("utf-8", errors="ignore")).hexdigest()
 
-    def _read_disk(self, key: str) -> tuple[bool, LyricsData | None]:
+    def _read_disk(self, key: str) -> LyricsData | None:
         p = CACHE_DIR / f"{key}.json"
         if not p.exists():
-            return False, None
+            return None
         try:
             obj = json.loads(p.read_text(encoding="utf-8"))
             if not obj.get("found"):
-                return True, None
+                # Clean up legacy negative cache files so tracks always retry
+                p.unlink(missing_ok=True)
+                return None
             synced = [(float(t), str(ln)) for t, ln in obj.get("synced", [])]
             plain = [str(ln) for ln in obj.get("plain", [])]
-            return True, LyricsData(synced=synced, plain=plain, source=str(obj.get("source", "cache")))
+            if not synced and not plain:
+                p.unlink(missing_ok=True)
+                return None
+            return LyricsData(synced=synced, plain=plain, source=str(obj.get("source", "cache")))
         except Exception:
-            return False, None
+            return None
 
-    def _write_disk(self, key: str, data: LyricsData | None) -> None:
+    def _write_disk(self, key: str, data: LyricsData) -> None:
+        if not data.has_any:
+            return
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             p = CACHE_DIR / f"{key}.json"
-            if data is None or not data.has_any:
-                payload = {"found": False}
-            else:
-                payload = {
-                    "found": True,
-                    "source": data.source,
-                    "synced": [[round(t, 3), ln] for t, ln in data.synced],
-                    "plain": data.plain[:120],
-                }
+            payload = {
+                "found": True,
+                "source": data.source,
+                "synced": [[round(t, 3), ln] for t, ln in data.synced],
+                "plain": data.plain[:120],
+            }
             p.write_text(json.dumps(payload), encoding="utf-8")
         except Exception:
             pass
 
-    def fetch(self, title: str, artist: str, album: str = "", duration: float = 0.0, track_path: Path | None = None) -> int:
+    def fetch(self, title: str, artist: str, album: str = "", duration: float = 0.0, track_path: Path | None = None, force: bool = False) -> int:
         with self._lock:
             self._req_id += 1
             rid = self._req_id
@@ -209,19 +220,20 @@ class LyricsManager:
                         pass
 
             key = self._cache_key(title, artist)
-            if key in self._mem_cache:
-                self.on_ready(rid, self._mem_cache[key])
-                return
-
-            hit, cached = self._read_disk(key)
-            if hit:
-                self._mem_cache[key] = cached
-                self.on_ready(rid, cached)
-                return
+            if not force:
+                if key in self._mem_cache:
+                    self.on_ready(rid, self._mem_cache[key])
+                    return
+                cached = self._read_disk(key)
+                if cached is not None:
+                    self._mem_cache[key] = cached
+                    self.on_ready(rid, cached)
+                    return
 
             fetched = _fetch_lrclib(title, artist, album, duration)
-            self._mem_cache[key] = fetched
-            self._write_disk(key, fetched)
+            if fetched is not None and fetched.has_any:
+                self._mem_cache[key] = fetched
+                self._write_disk(key, fetched)
             self.on_ready(rid, fetched)
 
         threading.Thread(target=worker, daemon=True).start()
